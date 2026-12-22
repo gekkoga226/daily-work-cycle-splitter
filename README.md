@@ -273,6 +273,19 @@ htmx + FastAPI UI で扱う候補データの入出力は、`tas_proto.schemas.c
 
 UTF-8（BOM 付き）で出力し、列順は `cycle_id`, `template_id`, `start_sec`, `end_sec`, `duration_sec`, `start_hms`, `end_hms`, `confidence`, `triage_level`, `coarse_start_sec`, `coarse_end_sec`, `boundary_refined`, `start_margin_score`, `end_margin_score`, `flags`（JSON 配列文字列）に固定します。
 
+### RF-DETR の検証用経路
+
+`tas-extract` の既定は Body7 です。RF-DETR Keypoint Preview の固定 ONNX を `rfdetr-keypoint-preview.onnx` としてモデルディレクトリに配置し、ハッシュを確認してから選択できます。配布 URL は未定です。
+
+```powershell
+python scripts/fetch_models.py --model rfdetr_keypoint_preview --models-dir <モデルディレクトリ> --verify-only
+tas-extract <timeline.json> --models-dir <モデルディレクトリ> --pose-model rfdetr --output <tracks.parquet>
+```
+
+CUDA Execution Provider が必要です。出力 Parquet の `tas.extract` メタデータにモデル名、ONNX の SHA256、復号版と閾値を記録します。5〜10 fps の RF-DETR 骨格と席状態を別途作成すれば、`tas-refine --fine-states` で境界を精緻化できます。`tas-refine --timeline` の動画再抽出は Body7 を使います。
+
+生成映像での統合検証では 4 サイクル中 1 件の検出にとどまり、受け入れ条件を満たしていません。RTX 5080 実機と実映像では未確認です。既定モデルの切り替えは行っていません。
+
 ## 10. ローカル Web UI（htmx + FastAPI）
 
 ローカルWeb UIで、動画登録・処理実行、ゾーン描画、手本指定、候補レビュー、出力・精度集計の5画面を操作できます。htmxは同梱済みで、外部CDN・外部フォントは使いません（オフライン動作）。
