@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}tas-proto{% endblock %} — tas-proto</title>
+  <link rel="stylesheet" href="/static/app.css">
+  <script src="/static/htmx.min.js" defer></script>
+  <script src="/static/video_tools.js" defer></script>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-left">
+      <a class="brand" href="/">tas-proto</a>
+      <div class="project-switcher">
+        <select onchange="location.href='/projects/' + this.value + '/{{ active_tab }}'" title="作業プロジェクトを切替">
+          {% for p in projects %}
+            <option value="{{ p.project_id }}" {% if p.project_id == project_id %}selected{% endif %}>
+              {{ p.name }}{% if p.is_demo %} [デモ]{% endif %}
+            </option>
+          {% endfor %}
+        </select>
+        <button type="button" class="btn btn-sm btn-subtle" data-open-dialog="new-project-dialog">+ 新規</button>
+      </div>
+    </div>
+    <nav>
+      <a href="/projects/{{ project_id }}/pipeline" class="{% if active_tab == 'pipeline' %}is-active{% endif %}">1. 動画登録・実行</a>
+      <a href="/projects/{{ project_id }}/zones" class="{% if active_tab == 'zones' %}is-active{% endif %}">2. ゾーン描画</a>
+      <a href="/projects/{{ project_id }}/template" class="{% if active_tab == 'template' %}is-active{% endif %}">3. 手本指定</a>
+      <a href="/projects/{{ project_id }}/candidates" class="{% if active_tab == 'candidates' %}is-active{% endif %}">4. 候補レビュー</a>
+      <a href="/projects/{{ project_id }}/export" class="{% if active_tab == 'export' %}is-active{% endif %}">5. 出力・精度集計</a>
+    </nav>
+  </header>
+
+  <main class="workspace">
+    {% block content %}{% endblock %}
+  </main>
+
+  <dialog id="new-project-dialog">
+    <h2>新規プロジェクトを作成</h2>
+    <form method="post" action="/projects">
+      <fieldset>
+        <legend>基本情報</legend>
+        <div class="field">
+          <label for="new-pid">プロジェクトID（英数字・ハイフン・アンダースコア）</label>
+          <input id="new-pid" name="project_id" type="text" required pattern="[A-Za-z0-9][A-Za-z0-9_-]{0,63}" placeholder="line_b_20261221">
+        </div>
+        <div class="field">
+          <label for="new-name">表示名</label>
+          <input id="new-name" name="name" type="text" placeholder="組立ライン B 午前撮影">
+        </div>
+        <div class="field">
+          <label for="new-videos">ローカルMP4パス（1行1ファイル、分割MP4は撮影順に列挙）</label>
+          <textarea id="new-videos" name="video_paths_text" rows="3" class="mono" placeholder="D:\videos\cam01_part1.mp4&#10;D:\videos\cam01_part2.mp4"></textarea>
+        </div>
+      </fieldset>
+      <div class="actions-row">
+        <button type="submit" class="btn btn-primary">作成して登録画面へ</button>
+        <button type="button" class="btn" data-close-dialog>閉じる</button>
+      </div>
+    </form>
+  </dialog>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

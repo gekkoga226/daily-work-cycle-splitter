@@ -1,0 +1,66 @@
+<div
+  id="pipeline-status-area"
+  {% if job.status == 'running' %}
+    hx-get="/projects/{{ project_id }}/pipeline/status"
+    hx-trigger="every 1s"
+    hx-swap="outerHTML"
+  {% endif %}
+>
+  {% if error_msg %}
+    <div class="status-banner is-error">{{ error_msg }}</div>
+  {% endif %}
+
+  <div class="actions-row" style="justify-content: space-between; margin-bottom: 8px;">
+    <div class="actions-row">
+      <span>実行状態:</span>
+      {% if job.status == 'running' %}
+        <span class="badge is-accent">実行中 ({{ job.current_step }})</span>
+      {% elif job.status == 'done' %}
+        <span class="badge is-ok">完了 ({{ job.finished_at }})</span>
+      {% elif job.status == 'error' %}
+        <span class="badge is-danger">エラー終了 (code {{ job.exit_code }})</span>
+      {% else %}
+        <span class="badge">待機中</span>
+      {% endif %}
+    </div>
+    <button
+      type="button"
+      class="btn btn-sm btn-subtle"
+      hx-get="/projects/{{ project_id }}/pipeline/status"
+      hx-target="#pipeline-status-area"
+      hx-swap="outerHTML"
+    >状態を更新</button>
+  </div>
+
+  <table class="data-table" style="margin-bottom: 10px;">
+    <thead>
+      <tr>
+        <th>ステップ</th>
+        <th>出力ファイル</th>
+        <th>状態</th>
+        <th>サイズ</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for item in artifacts %}
+        <tr>
+          <td>{{ item.label }}</td>
+          <td class="mono">{{ item.filename }}</td>
+          <td>
+            {% if job.status == 'running' and job.current_step == item.step %}
+              <span class="badge is-accent">実行中</span>
+            {% elif item.exists %}
+              <span class="badge is-ok">生成済</span>
+            {% else %}
+              <span class="badge">未生成</span>
+            {% endif %}
+          </td>
+          <td class="mono">{% if item.size_kb is not none %}{{ "%.1f"|format(item.size_kb) }} KB{% else %}—{% endif %}</td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+
+  <h3>実行ログ</h3>
+  <pre class="log-console">{% if job.logs %}{{ job.logs | join('\n') }}{% else %}処理はまだ実行されていません。上のボタンからステップを選択してください。{% endif %}</pre>
+</div>

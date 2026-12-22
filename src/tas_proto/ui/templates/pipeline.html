@@ -1,0 +1,106 @@
+{% extends "base.html" %}
+{% block title %}動画登録と処理実行{% endblock %}
+
+{% block content %}
+<div class="page-bar">
+  <h1>動画登録と処理ステップ実行</h1>
+  <div class="page-meta">
+    <span>モデル参照先: <code class="mono">{{ models_dir }}</code></span>
+    {% if models_ready %}
+      <span class="badge is-ok">ONNX重み準備済</span>
+    {% else %}
+      <span class="badge is-warn">ONNX重み未配置</span>
+    {% endif %}
+  </div>
+</div>
+
+{% if notice == "saved" %}
+  <div class="status-banner is-ok">動画パスと処理設定を保存しました。</div>
+{% endif %}
+
+<div class="pipeline-layout">
+  <section class="panel">
+    <h2>入力動画と処理パラメータ</h2>
+    <form method="post" action="/projects/{{ project_id }}/config">
+      <fieldset>
+        <legend>対象動画（分割MP4対応）</legend>
+        <div class="field">
+          <label for="cfg-name">プロジェクト表示名</label>
+          <input id="cfg-name" type="text" name="name" value="{{ project.name }}" required>
+        </div>
+        <div class="field">
+          <label for="cfg-videos">ローカル動画パス（1行1ファイル、またはフォルダ1行）</label>
+          <textarea id="cfg-videos" name="video_paths_text" rows="4" class="mono">{{ project.video_paths | join('\n') }}</textarea>
+          <p class="hint">分割録画のMP4を複数行で撮影順に並べると、結合ファイルを作らず時刻索引（timeline.json）へ連結します。</p>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>解析パラメータ</legend>
+        <div class="field-row">
+          <div class="field">
+            <label for="cfg-seat">対象席ゾーンID</label>
+            <input id="cfg-seat" type="text" name="seat_zone_id" value="{{ project.seat_zone_id }}" list="seat-options">
+            <datalist id="seat-options">
+              {% for ws in workstations %}
+                <option value="{{ ws }}"></option>
+              {% endfor %}
+            </datalist>
+          </div>
+          <div class="field">
+            <label for="cfg-ifps">索引・粗抽出 fps</label>
+            <input id="cfg-ifps" type="number" step="0.5" min="0.5" max="30" name="ingest_fps" value="{{ project.ingest_fps }}">
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="cfg-rfps">境界精緻化 fps（5〜10）</label>
+            <input id="cfg-rfps" type="number" step="1" min="5" max="10" name="refine_fps" value="{{ project.refine_fps }}">
+          </div>
+          <div class="field">
+            <label for="cfg-rad">探索半径（秒）</label>
+            <input id="cfg-rad" type="number" step="1" min="2" max="60" name="refine_radius" value="{{ project.refine_radius }}">
+          </div>
+        </div>
+      </fieldset>
+
+      <div class="actions-row">
+        <button type="submit" class="btn btn-primary">設定を保存</button>
+      </div>
+    </form>
+
+    {% if timeline %}
+      <div style="margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line);">
+        <h3>現在のタイムライン索引</h3>
+        <p class="hint mono">
+          動画数: {{ timeline.segments | length }}本 / 総尺: {{ "%.1f"|format(timeline.duration_sec) }}秒 / 基準fps: {{ timeline.fps }} / 録画空白: {{ timeline.recording_gap | length }}件
+        </p>
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>処理ステップ実行とログ</h2>
+    <p class="hint" style="margin-bottom: 10px;">
+      既存CLI（tas-ingest / tas-extract / tas-state / tas-match / tas-refine）をそのまま呼び出します。ゾーン定義は「2. ゾーン描画」、手本定義は「3. 手本指定」で作成してください。
+    </p>
+    <div class="actions-row" style="margin-bottom: 12px;">
+      {% for key, label in [
+        ("ingest", "1. 動画索引化"),
+        ("extract", "2. 骨格抽出"),
+        ("state", "3. 席状態列化"),
+        ("match", "4. 見本照合"),
+        ("refine", "5. 境界精緻化"),
+        ("all", "全ステップ連続実行")
+      ] %}
+        <form hx-post="/projects/{{ project_id }}/pipeline/run" hx-target="#pipeline-status-area" hx-swap="outerHTML">
+          <input type="hidden" name="step" value="{{ key }}">
+          <button type="submit" class="btn {% if key == 'all' %}btn-primary{% else %}btn-subtle{% endif %}">{{ label }}</button>
+        </form>
+      {% endfor %}
+    </div>
+
+    {% include "partials/pipeline_status.html" %}
+  </section>
+</div>
+{% endblock %}

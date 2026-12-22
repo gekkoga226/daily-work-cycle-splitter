@@ -1,0 +1,70 @@
+<div id="evaluate-result-box">
+  {% if eval_error %}
+    <div class="status-banner is-error">{{ eval_error }}</div>
+  {% elif eval_result %}
+    <div class="metrics-strip">
+      <div class="metric-cell {% if eval_result.recall is not none and eval_result.recall < 0.9 %}is-warn{% endif %}">
+        <div class="m-label">Recall（再現率）</div>
+        <div class="m-val mono">
+          {% if eval_result.recall is not none %}{{ "%.1f"|format(eval_result.recall * 100) }}%{% else %}N/A{% endif %}
+        </div>
+        <div class="m-sub mono">{{ eval_result.matched_count }} / {{ eval_result.truth_count }} 一致</div>
+      </div>
+      <div class="metric-cell {% if eval_result.false_positives > 0 %}is-warn{% endif %}">
+        <div class="m-label">誤検出数 (FP)</div>
+        <div class="m-val mono">{{ eval_result.false_positives }} 件</div>
+        <div class="m-sub mono">見逃し {{ eval_result.false_negatives }} 件</div>
+      </div>
+      <div class="metric-cell">
+        <div class="m-label">境界誤差 中央値</div>
+        <div class="m-val mono">
+          {% if eval_result.boundary_error_median_sec is not none %}{{ "%.3f"|format(eval_result.boundary_error_median_sec) }} s{% else %}N/A{% endif %}
+        </div>
+        <div class="m-sub mono">対象 {{ eval_result.boundary_count }} 境界</div>
+      </div>
+      <div class="metric-cell">
+        <div class="m-label">誤差 @1s / P95</div>
+        <div class="m-val mono">
+          {% if eval_result.boundary_error_within_1s_rate is not none %}{{ "%.0f"|format(eval_result.boundary_error_within_1s_rate * 100) }}%{% else %}N/A{% endif %}
+        </div>
+        <div class="m-sub mono">
+          P95: {% if eval_result.boundary_error_p95_sec is not none %}{{ "%.3f"|format(eval_result.boundary_error_p95_sec) }} s{% else %}N/A{% endif %}
+        </div>
+      </div>
+    </div>
+
+    {% if eval_result.matches %}
+      <h3>1対1 対応付け内訳（tIoU ≥ {{ eval_result.tiou_threshold }}）</h3>
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>正解</th>
+            <th>候補</th>
+            <th>tIoU</th>
+            <th>開始誤差(秒)</th>
+            <th>終了誤差(秒)</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for m in eval_result.matches %}
+            <tr>
+              <td class="mono">{{ m.truth_id }}</td>
+              <td class="mono">{{ m.cycle_id }}</td>
+              <td class="mono">{{ "%.3f"|format(m.tiou) }}</td>
+              <td class="mono">{{ "%.3f"|format(m.start_error_sec) }}</td>
+              <td class="mono">{{ "%.3f"|format(m.end_error_sec) }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% endif %}
+
+    {% if eval_result.false_positive_cycles %}
+      <p class="hint" style="margin-top: 8px; color: var(--danger);">
+        誤検出候補: {% for fp in eval_result.false_positive_cycles %}<code class="mono">{{ fp.cycle_id }}</code> {% endfor %}
+      </p>
+    {% endif %}
+  {% else %}
+    <p class="hint">正解CSVを指定して「精度を集計」を押すと、Recall・誤検出数・境界誤差（中央値 / @1s / P95）を表示します。</p>
+  {% endif %}
+</div>

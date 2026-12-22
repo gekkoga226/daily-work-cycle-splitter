@@ -1,0 +1,115 @@
+{% extends "base.html" %}
+{% block title %}候補レビュー{% endblock %}
+
+{% block content %}
+<div class="page-bar">
+  <h1>検出候補の境界を確認・調整して確定</h1>
+  <div class="page-meta" id="review-counts-header">
+    <span>全 <strong class="mono">{{ counts.total }}</strong> 件</span>
+    <span>要確認 <strong class="mono">{{ counts.review_triage }}</strong> 件</span>
+    <span>OK <strong class="mono">{{ counts.ok }}</strong></span>
+    <span>NG <strong class="mono">{{ counts.ng }}</strong></span>
+    <span>未確定 <strong class="mono">{{ counts.pending }}</strong></span>
+  </div>
+</div>
+
+{% if not cand_doc or not items %}
+  <div class="panel">
+    <h2>表示できる候補がありません</h2>
+    <p class="hint">
+      条件に一致する候補がないか、見本照合（tas-match）が未実行です。「1. 動画登録・実行」で処理を実行するか、フィルタを「すべて」に戻してください。
+    </p>
+    <div class="actions-row" style="margin-top: 10px;">
+      <a class="btn btn-primary" href="/projects/{{ project_id }}/candidates">フィルタを解除</a>
+      <a class="btn" href="/projects/{{ project_id }}/pipeline">処理実行画面へ</a>
+    </div>
+  </div>
+{% else %}
+  {% if duration_sec > 0 %}
+    <div class="timeline-overview">
+      <div class="timeline-head">
+        <span>タイムライン上の候補分布（クリックで対象候補を表示）</span>
+        <span class="mono">0.0s 〜 {{ "%.1f"|format(duration_sec) }}s</span>
+      </div>
+      <div class="timeline-track">
+        {% for c in cand_doc.candidates %}
+          {% set left_pct = (c.start_sec / duration_sec * 100) %}
+          {% set width_pct = ((c.end_sec - c.start_sec) / duration_sec * 100) %}
+          <a
+            class="timeline-seg mono {% if c.cycle_id == selected_id %}is-selected{% endif %} {% if c.triage_level == 'review' %}is-review{% else %}is-ok{% endif %}"
+            style="left: {{ '%.2f'|format(left_pct) }}%; width: {{ '%.2f'|format(width_pct if width_pct > 0.6 else 0.6) }}%;"
+            title="{{ c.cycle_id }} ({{ c.start_hms }}〜{{ c.end_hms }} / 信頼度 {{ '%.3f'|format(c.confidence) }})"
+            href="/projects/{{ project_id }}/candidates?selected={{ c.cycle_id }}&sort={{ sort }}&filter_by={{ filter_by }}"
+          >{{ c.cycle_id }}</a>
+        {% endfor %}
+      </div>
+    </div>
+  {% endif %}
+
+  <div class="review-layout">
+    <aside class="queue-pane">
+      <div class="queue-controls">
+        <div class="queue-summary" id="queue-summary-bar">
+          <span>表示 <strong>{{ items | length }}</strong> 件</span>
+          <span>OK <strong>{{ counts.ok }}</strong></span>
+          <span>NG <strong>{{ counts.ng }}</strong></span>
+        </div>
+        <form method="get" action="/projects/{{ project_id }}/candidates" class="queue-filters">
+          <select name="sort" onchange="this.form.submit()" title="並び順">
+            <option value="confidence_asc" {% if sort == 'confidence_asc' %}selected{% endif %}>要確認・低信頼度順</option>
+            <option value="confidence_desc" {% if sort == 'confidence_desc' %}selected{% endif %}>信頼度 高い順</option>
+            <option value="time" {% if sort == 'time' %}selected{% endif %}>開始時刻順</option>
+          </select>
+          <select name="filter_by" onchange="this.form.submit()" title="絞り込み">
+            <option value="all" {% if filter_by == 'all' %}selected{% endif %}>すべて</option>
+            <option value="review" {% if filter_by == 'review' %}selected{% endif %}>要確認のみ</option>
+            <option value="ok" {% if filter_by == 'ok' %}selected{% endif %}>OKのみ</option>
+            <option value="ng" {% if filter_by == 'ng' %}selected{% endif %}>NGのみ</option>
+          </select>
+        </form>
+      </div>
+
+      <ul class="queue-list">
+        {% for item in items %}
+          <li>
+            <button
+              type="button"
+              id="queue-row-{{ item.cycle_id }}"
+              class="queue-item {% if item.cycle_id == selected_id %}is-selected{% endif %}"
+              hx-get="/projects/{{ project_id }}/candidates/{{ item.cycle_id }}/detail"
+              hx-target="#candidate-detail-pane"
+              hx-swap="outerHTML"
+            >
+              <div class="q-top">
+                <span class="q-id mono">{{ item.cycle_id }}</span>
+                <span class="mono" style="font-weight: 700;">信頼度 {{ "%.3f"|format(item.confidence) }}</span>
+              </div>
+              <div class="q-time mono">{{ item.start_hms }} 〜 {{ item.end_hms }}（{{ "%.1f"|format(item.duration_sec) }}s）</div>
+              <div class="q-meta">
+                {% if item.review_status == 'ok' %}
+                  <span class="q-status is-ok">確定 OK</span>
+                {% elif item.review_status == 'ng' %}
+                  <span class="q-status is-danger">除外 NG</span>
+                {% else %}
+                  <span class="q-status">未確定</span>
+                {% endif %}
+                {% if item.triage_level == 'review' %}
+                  <span class="badge is-warn">要確認</span>
+                {% endif %}
+                {% if item.bank_added %}
+                  <span class="badge is-accent">バンク済</span>
+                {% endif %}
+                {% for fb in item.flag_badges %}
+                  <span class="badge is-warn">{{ fb.label }}</span>
+                {% endfor %}
+              </div>
+            </button>
+          </li>
+        {% endfor %}
+      </ul>
+    </aside>
+
+    {% include "partials/candidate_detail.html" %}
+  </div>
+{% endif %}
+{% endblock %}

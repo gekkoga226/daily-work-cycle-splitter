@@ -1,0 +1,38 @@
+{
+  "schema_version": "1.0",
+  "models": [
+    {
+      "id": "yolox_m_coco",
+      "role": "person_detector",
+      "filename": "yolox_m_coco.onnx",
+      "source_url": "https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_m.onnx",
+      "source_filename": "yolox_m.onnx",
+      "archive_type": "raw",
+      "size_bytes": 101259744,
+      "sha256": "21ff6cfdeb53b013bac2249599e55f00bff3cfdfdab37ed7a4620818c1d15b3f",
+      "input_size": [640, 640],
+      "dataset": "COCO (80 classes)",
+      "code_license": "Apache-2.0",
+      "local_verification_only": false,
+      "license_notice": "Megvii 公式 YOLOX-m (COCO 単独学習済み)。コードは Apache-2.0、COCO アノテーションは CC BY 4.0（元画像は Flickr 利用規約）。利用目的に応じて配布元の利用条件を確認してください。"
+    },
+    {
+      "id": "rtmpose_m_body7_256x192",
+      "role": "pose_estimator",
+      "filename": "rtmpose_m_body7_256x192.onnx",
+      "source_url": "https://download.openmmlab.com/mmpose/v1/projects/rtmposev1/onnx_sdk/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+      "source_filename": "rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504.zip",
+      "archive_type": "zip",
+      "archive_member": "20230831/rtmpose_onnx/rtmpose-m_simcc-body7_pt-body7_420e-256x192-e48f03d0_20230504/end2end.onnx",
+      "archive_size_bytes": 50799818,
+      "archive_sha256": "f7fbb6c5c11a1bb70f3d445e4ddec5d144ea89ad5649c081ef976f9b24a0b741",
+      "size_bytes": 54330655,
+      "sha256": "5c0a4bf67953e6d2ac43ce15e77dc9d5d354ae18430a47d2c5963a7bc5683e3c",
+      "input_size": [192, 256],
+      "dataset": "Body7 (AI Challenger, MS COCO, CrowdPose, MPII, sub-JHMDB, Halpe, PoseTrack18)",
+      "code_license": "Apache-2.0",
+      "local_verification_only": true,
+      "license_notice": "【ローカル検証限定】OpenMMLab 公式 Body7 複合データセット学習済み重み。複合データセットに非商用条件が混在する可能性があるため、ローカル技術検証に限って使用してください。本番運用や再配布には、その用途で利用できるモデルを選び、利用条件を確認してください。"
+    }
+  ]
+}

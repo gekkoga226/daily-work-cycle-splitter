@@ -1,0 +1,113 @@
+{% extends "base.html" %}
+{% block title %}結果エクスポートと精度集計{% endblock %}
+
+{% block content %}
+<div class="page-bar">
+  <h1>結果出力（CSV / JSON）と正解CSVとの精度集計</h1>
+  <div class="page-meta">
+    <span>候補数: <strong class="mono">{{ counts.total }}</strong> 件（OK {{ counts.ok }} / NG {{ counts.ng }} / 未確定 {{ counts.pending }}）</span>
+  </div>
+</div>
+
+<div class="export-layout">
+  <section class="panel">
+    <div class="actions-row" style="justify-content: space-between; margin-bottom: 10px;">
+      <h2 style="margin: 0;">検出結果ダウンロードと一覧</h2>
+      {% if cand_doc %}
+        <div class="actions-row">
+          <a class="btn btn-primary" href="/projects/{{ project_id }}/export/candidates.csv">CSV ダウンロード（全件）</a>
+          <a class="btn" href="/projects/{{ project_id }}/export/candidates.csv?only_ok=1">確定OKのみ CSV</a>
+          <a class="btn" href="/projects/{{ project_id }}/export/candidates.json">JSON ダウンロード</a>
+        </div>
+      {% endif %}
+    </div>
+
+    {% if items %}
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>ID</th>
+            <th>開始</th>
+            <th>終了</th>
+            <th>尺(秒)</th>
+            <th>信頼度</th>
+            <th>判定</th>
+            <th>フラグ</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for item in items %}
+            <tr>
+              <td class="mono" style="font-weight: 700;">{{ item.cycle_id }}</td>
+              <td class="mono">{{ item.start_hms }}</td>
+              <td class="mono">{{ item.end_hms }}</td>
+              <td class="mono">{{ "%.2f"|format(item.duration_sec) }}</td>
+              <td class="mono">{{ "%.3f"|format(item.confidence) }}</td>
+              <td>
+                {% if item.review_status == 'ok' %}
+                  <span class="badge is-ok">OK</span>
+                {% elif item.review_status == 'ng' %}
+                  <span class="badge is-danger">NG</span>
+                {% else %}
+                  <span class="badge">未確定</span>
+                {% endif %}
+              </td>
+              <td>
+                {% for fb in item.flag_badges %}
+                  <span class="badge is-warn">{{ fb.label }}</span>
+                {% else %}
+                  <span style="color: var(--ink-muted);">—</span>
+                {% endfor %}
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    {% else %}
+      <p class="hint">出力対象の候補データがありません。</p>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>精度自動集計</h2>
+    <p class="hint" style="margin-bottom: 10px;">
+      正解CSV（列: <code class="mono">start_sec, end_sec</code>）と <code class="mono">candidates.json</code> を tIoU（時間区間の重なり率）しきい値以上で1対1対応付けし、Recall・誤検出数・境界誤差を集計します（内部処理: <code class="mono">evaluate.py</code>）。
+    </p>
+    <form
+      hx-post="/projects/{{ project_id }}/evaluate"
+      hx-target="#evaluate-result-box"
+      hx-swap="outerHTML"
+      enctype="multipart/form-data"
+    >
+      <fieldset>
+        <legend>正解データ指定</legend>
+        <div class="field">
+          <label for="eval-path">ローカル正解CSVパス（プロジェクト同梱ファイル利用可）</label>
+          <input id="eval-path" type="text" name="truth_path" class="mono" value="{{ default_truth_path }}" placeholder="ground_truth.csv または絶対パス">
+        </div>
+        <div class="field">
+          <label for="eval-file">または CSVファイルをアップロード（指定時はアップロード優先）</label>
+          <input id="eval-file" type="file" name="truth_file" accept=".csv,text/csv">
+        </div>
+        <div class="field-row-eval">
+          <div class="field">
+            <label for="eval-tiou">tIoU しきい値</label>
+            <input id="eval-tiou" type="number" step="0.05" min="0.1" max="1.0" name="tiou_threshold" class="mono" value="{{ tiou_threshold }}">
+          </div>
+          <div class="field">
+            <label class="checkbox-label">
+              <input type="checkbox" name="exclude_ng" value="true" {% if exclude_ng %}checked{% endif %}>
+              レビューでNGにした候補を除外
+            </label>
+          </div>
+        </div>
+      </fieldset>
+      <div class="actions-row" style="margin-bottom: 12px;">
+        <button type="submit" class="btn btn-primary">精度を集計</button>
+      </div>
+    </form>
+
+    {% include "partials/evaluate_result.html" %}
+  </section>
+</div>
+{% endblock %}

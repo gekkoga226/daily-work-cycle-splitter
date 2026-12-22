@@ -1,0 +1,265 @@
+{% set c = detail.candidate %}
+<section id="candidate-detail-pane" class="detail-pane">
+  {% if flash_msg %}
+    <div class="status-banner {% if flash_kind == 'ok' %}is-ok{% elif flash_kind == 'error' %}is-error{% else %}is-info{% endif %}">
+      {{ flash_msg }}
+    </div>
+  {% endif %}
+
+  <div class="detail-header">
+    <div class="detail-title">
+      <h2 class="mono">{{ c.cycle_id }}</h2>
+      <span class="mono" style="font-weight: 700;">{{ c.start_hms }} 〜 {{ c.end_hms }}（{{ "%.2f"|format(c.duration_sec) }}秒）</span>
+      <span class="badge {% if c.triage_level == 'review' %}is-warn{% else %}is-ok{% endif %}">
+        信頼度 {{ "%.3f"|format(c.confidence) }} / {% if c.triage_level == 'review' %}要確認{% else %}自動OK圏{% endif %}
+      </span>
+      {% if c.review_status == 'ok' %}
+        <span class="badge is-ok">確定 OK</span>
+      {% elif c.review_status == 'ng' %}
+        <span class="badge is-danger">除外 NG</span>
+      {% else %}
+        <span class="badge">未確定</span>
+      {% endif %}
+      {% for fb in c.flag_badges %}
+        <span class="badge is-warn">{{ fb.label }}</span>
+      {% endfor %}
+    </div>
+
+    <div class="actions-row">
+      <form hx-post="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/review" hx-target="#candidate-detail-pane" hx-swap="outerHTML">
+        <input type="hidden" name="status" value="ok">
+        <button type="submit" class="btn btn-ok">OK（正例確定）</button>
+      </form>
+      <form hx-post="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/review" hx-target="#candidate-detail-pane" hx-swap="outerHTML">
+        <input type="hidden" name="status" value="ng">
+        <button type="submit" class="btn btn-danger">NG（誤検出）</button>
+      </form>
+      <form hx-post="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/review" hx-target="#candidate-detail-pane" hx-swap="outerHTML">
+        <input type="hidden" name="status" value="pending">
+        <button type="submit" class="btn btn-subtle">未確定に戻す</button>
+      </form>
+    </div>
+  </div>
+
+  <div class="strips-block">
+    <div>
+      <div class="strip-row-head">
+        <span><strong>開始境界</strong> <span class="mono">{{ c.start_hms }} ({{ "%.2f"|format(c.start_sec) }}s)</span></span>
+        <span class="strip-sub mono">アンカー一致 {{ "%.2f"|format(c.start_margin_score) }}{% if c.coarse_start_sec is defined %} / 粗境界 {{ "%.2f"|format(c.coarse_start_sec) }}s{% endif %} — 各フレームをクリックで動画移動</span>
+      </div>
+      <div class="strip-grid">
+        {% for f in detail.start_strip %}
+          <figure
+            class="strip-frame {% if f.is_center %}is-center{% endif %}"
+            data-seek-sec="{{ f.sec }}"
+            data-seek-seg="{{ detail.start_seg_idx }}"
+            data-seek-play="0"
+          >
+            {% if detail.has_video %}
+              <img src="/api/projects/{{ detail.project_id }}/frame?sec={{ f.sec }}&width=320" alt="開始境界 {{ f.offset_label }}" loading="lazy">
+            {% endif %}
+            <figcaption class="mono">
+              <span>{{ f.offset_label }}</span>
+              <span>{{ "%.1f"|format(f.sec) }}s</span>
+            </figcaption>
+          </figure>
+        {% endfor %}
+      </div>
+    </div>
+
+    <div>
+      <div class="strip-row-head">
+        <span><strong>終了境界</strong> <span class="mono">{{ c.end_hms }} ({{ "%.2f"|format(c.end_sec) }}s)</span></span>
+        <span class="strip-sub mono">アンカー一致 {{ "%.2f"|format(c.end_margin_score) }}{% if c.coarse_end_sec is defined %} / 粗境界 {{ "%.2f"|format(c.coarse_end_sec) }}s{% endif %}</span>
+      </div>
+      <div class="strip-grid">
+        {% for f in detail.end_strip %}
+          <figure
+            class="strip-frame {% if f.is_center %}is-center{% endif %}"
+            data-seek-sec="{{ f.sec }}"
+            data-seek-seg="{{ detail.end_seg_idx }}"
+            data-seek-play="0"
+          >
+            {% if detail.has_video %}
+              <img src="/api/projects/{{ detail.project_id }}/frame?sec={{ f.sec }}&width=320" alt="終了境界 {{ f.offset_label }}" loading="lazy">
+            {% endif %}
+            <figcaption class="mono">
+              <span>{{ f.offset_label }}</span>
+              <span>{{ "%.1f"|format(f.sec) }}s</span>
+            </figcaption>
+          </figure>
+        {% endfor %}
+      </div>
+    </div>
+  </div>
+
+  <div class="workbench-split">
+    <div class="monitor-box">
+      {% if detail.has_video %}
+        <video
+          id="review-video"
+          controls
+          preload="metadata"
+          poster="/api/projects/{{ detail.project_id }}/frame?sec={{ c.start_sec }}&width=640"
+          src="/api/projects/{{ detail.project_id }}/video/{{ detail.start_seg_idx }}"
+          data-video-base="/api/projects/{{ detail.project_id }}/video"
+          data-current-seg="{{ detail.start_seg_idx }}"
+        ></video>
+        <div class="monitor-controls">
+          <div class="actions-row">
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              data-seek-sec="{{ (detail.start_local_sec - 2.0) if detail.start_local_sec > 2.0 else 0 }}"
+              data-seek-seg="{{ detail.start_seg_idx }}"
+              data-seek-play="1"
+              data-seek-span="4.5"
+            >開始前後を再生</button>
+            <button
+              type="button"
+              class="btn btn-sm btn-primary"
+              data-seek-sec="{{ (detail.end_local_sec - 2.0) if detail.end_local_sec > 2.0 else 0 }}"
+              data-seek-seg="{{ detail.end_seg_idx }}"
+              data-seek-play="1"
+              data-seek-span="4.5"
+            >終了前後を再生</button>
+            <button
+              type="button"
+              class="btn btn-sm"
+              data-seek-sec="{{ detail.start_local_sec }}"
+              data-seek-seg="{{ detail.start_seg_idx }}"
+              data-seek-play="1"
+            >候補全区間を再生</button>
+          </div>
+          <span id="review-video-time" class="mono">{{ "%.2f"|format(detail.start_local_sec) }} s</span>
+        </div>
+      {% else %}
+        <div style="padding: 28px 16px; color: #c6ceca;">動画ファイルが紐付いていません。</div>
+      {% endif %}
+    </div>
+
+    <div class="panel">
+      <h3>境界時刻の微調整</h3>
+      <div class="nudge-grid">
+        <div class="nudge-box">
+          <div class="nudge-label">
+            <span>開始時刻</span>
+            <span class="mono">{{ "%.2f"|format(c.start_sec) }}s</span>
+          </div>
+          <div class="nudge-btns">
+            {% for d in (-1.0, -0.5, -0.1, 0.1, 0.5, 1.0) %}
+              <form hx-post="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/adjust" hx-target="#candidate-detail-pane" hx-swap="outerHTML">
+                <input type="hidden" name="delta_start" value="{{ d }}">
+                <button type="submit" class="btn btn-sm mono">{{ "%+.1f"|format(d) }}</button>
+              </form>
+            {% endfor %}
+          </div>
+        </div>
+        <div class="nudge-box">
+          <div class="nudge-label">
+            <span>終了時刻</span>
+            <span class="mono">{{ "%.2f"|format(c.end_sec) }}s</span>
+          </div>
+          <div class="nudge-btns">
+            {% for d in (-1.0, -0.5, -0.1, 0.1, 0.5, 1.0) %}
+              <form hx-post="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/adjust" hx-target="#candidate-detail-pane" hx-swap="outerHTML">
+                <input type="hidden" name="delta_end" value="{{ d }}">
+                <button type="submit" class="btn btn-sm mono">{{ "%+.1f"|format(d) }}</button>
+              </form>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+
+      <form hx-post="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/adjust" hx-target="#candidate-detail-pane" hx-swap="outerHTML" style="margin-bottom: 10px;">
+        <div class="field-row">
+          <div class="field">
+            <label for="adj-start">開始（秒）</label>
+            <input id="adj-start" type="number" step="0.05" min="0" name="start_sec" class="mono" value="{{ c.start_sec }}">
+          </div>
+          <div class="field">
+            <label for="adj-end">終了（秒）</label>
+            <input id="adj-end" type="number" step="0.05" min="0" name="end_sec" class="mono" value="{{ c.end_sec }}">
+          </div>
+          <div class="field" style="justify-content: flex-end;">
+            <button type="submit" class="btn btn-subtle">時刻を適用</button>
+          </div>
+        </div>
+      </form>
+
+      <details class="bank-drawer" {% if c.review_status in ('ok', 'ng') or c.bank_added %}open{% endif %}>
+        <summary>
+          手本バンクへ追加（現在 {{ detail.bank_count }} 件）
+          {% if c.bank_added %}<span class="badge is-accent" style="margin-left: 6px;">追記済: {{ c.bank_template_id }}</span>{% endif %}
+        </summary>
+        <p class="hint" style="margin: 4px 0 6px;">確認済みの正例・負例を蓄積し、次回照合の精度向上と誤検出抑止に使うデータです。</p>
+        <form hx-post="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/bank-add" hx-target="#candidate-detail-pane" hx-swap="outerHTML">
+          <div class="field-row">
+            <div class="field">
+              <label for="bank-tid">登録ID</label>
+              <input id="bank-tid" type="text" name="template_id" class="mono" value="{{ c.bank_template_id or detail.suggested_bank_id }}" required>
+            </div>
+            <div class="field">
+              <label for="bank-label">種別</label>
+              <select id="bank-label" name="label">
+                <option value="positive" {% if c.review_status != 'ng' %}selected{% endif %}>正例 (positive)</option>
+                <option value="negative" {% if c.review_status == 'ng' %}selected{% endif %}>負例 (negative)</option>
+              </select>
+            </div>
+          </div>
+          <div class="actions-row" style="margin-top: 6px;">
+            <button type="submit" class="btn btn-sm btn-primary">手本バンクへ追記</button>
+          </div>
+        </form>
+      </details>
+
+      <p class="hint mono">
+        方式: {{ c.evidence.method }} / 姿勢品質: {{ "%.0f"|format(c.evidence.pose_quality * 100) }}% / 遮蔽率: {{ "%.0f"|format(c.evidence.occluded_ratio * 100) }}% / 精緻化: {{ "済" if c.boundary_refined else "未完" }}
+      </p>
+    </div>
+  </div>
+</section>
+
+{% if oob_update %}
+  <div class="page-meta" id="review-counts-header" hx-swap-oob="true">
+    <span>全 <strong class="mono">{{ counts.total }}</strong> 件</span>
+    <span>要確認 <strong class="mono">{{ counts.review_triage }}</strong> 件</span>
+    <span>OK <strong class="mono">{{ counts.ok }}</strong></span>
+    <span>NG <strong class="mono">{{ counts.ng }}</strong></span>
+    <span>未確定 <strong class="mono">{{ counts.pending }}</strong></span>
+  </div>
+
+  <button
+    type="button"
+    id="queue-row-{{ c.cycle_id }}"
+    class="queue-item is-selected"
+    hx-get="/projects/{{ detail.project_id }}/candidates/{{ c.cycle_id }}/detail"
+    hx-target="#candidate-detail-pane"
+    hx-swap="outerHTML"
+    hx-swap-oob="true"
+  >
+    <div class="q-top">
+      <span class="q-id mono">{{ c.cycle_id }}</span>
+      <span class="mono" style="font-weight: 700;">信頼度 {{ "%.3f"|format(c.confidence) }}</span>
+    </div>
+    <div class="q-time mono">{{ c.start_hms }} 〜 {{ c.end_hms }}（{{ "%.1f"|format(c.duration_sec) }}s）</div>
+    <div class="q-meta">
+      {% if c.review_status == 'ok' %}
+        <span class="q-status is-ok">確定 OK</span>
+      {% elif c.review_status == 'ng' %}
+        <span class="q-status is-danger">除外 NG</span>
+      {% else %}
+        <span class="q-status">未確定</span>
+      {% endif %}
+      {% if c.triage_level == 'review' %}
+        <span class="badge is-warn">要確認</span>
+      {% endif %}
+      {% if c.bank_added %}
+        <span class="badge is-accent">バンク済</span>
+      {% endif %}
+      {% for fb in c.flag_badges %}
+        <span class="badge is-warn">{{ fb.label }}</span>
+      {% endfor %}
+    </div>
+  </button>
+{% endif %}

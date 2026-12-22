@@ -1,0 +1,140 @@
+{% extends "base.html" %}
+{% block title %}手本サイクル指定{% endblock %}
+
+{% block content %}
+<div class="page-bar">
+  <h1>動画シーク再生で手本サイクルの開始・終了時刻を指定</h1>
+  <div class="page-meta">
+    <span>総尺: <strong class="mono">{{ "%.1f"|format(duration_sec) }} 秒</strong></span>
+    <span>分割動画数: <strong class="mono">{{ segments | length }} 本</strong></span>
+  </div>
+</div>
+
+<div id="template-save-result"></div>
+
+<div class="template-layout">
+  <section class="monitor-box">
+    {% if segments %}
+      <video
+        id="template-video"
+        controls
+        preload="metadata"
+        poster="/api/projects/{{ project_id }}/frame?sec={{ template_doc.start_sec }}&width=640"
+        src="/api/projects/{{ project_id }}/video/0"
+        data-video-base="/api/projects/{{ project_id }}/video"
+        data-total-duration="{{ duration_sec }}"
+      ></video>
+      <div class="monitor-controls">
+        <div class="actions-row">
+          <span>現在位置: <strong id="tpl-current-sec" class="mono">0.00 s (00:00:00.0)</strong></span>
+          {% if segments | length > 1 %}
+            <select id="template-segment-select" style="height: 26px; font-size: 12px;">
+              {% for seg in segments %}
+                <option value="{{ seg.index }}">#{{ seg.index + 1 }} {{ seg.name }} ({{ "%.1f"|format(seg.start_sec) }}s〜)</option>
+              {% endfor %}
+            </select>
+          {% endif %}
+        </div>
+        <div class="actions-row">
+          <button type="button" class="btn btn-sm" data-tpl-step="-1.0">-1.0s</button>
+          <button type="button" class="btn btn-sm" data-tpl-step="-0.1">-0.1s</button>
+          <button type="button" class="btn btn-sm" data-tpl-step="0.1">+0.1s</button>
+          <button type="button" class="btn btn-sm" data-tpl-step="1.0">+1.0s</button>
+        </div>
+      </div>
+      <div class="monitor-controls" style="border-top: 1px solid rgb(255 255 255 / 12%);">
+        <div class="actions-row">
+          <button type="button" id="btn-mark-start" class="btn btn-sm btn-primary">現在位置を開始時刻に設定</button>
+          <button type="button" id="btn-mark-end" class="btn btn-sm btn-primary">現在位置を終了時刻に設定</button>
+        </div>
+        <div class="actions-row">
+          <button type="button" id="btn-jump-start" class="btn btn-sm">開始位置へ移動</button>
+          <button type="button" id="btn-jump-end" class="btn btn-sm">終了位置へ移動</button>
+        </div>
+      </div>
+    {% else %}
+      <div style="padding: 40px 20px; color: #c6ceca;">
+        動画索引（timeline.json）が未生成です。「1. 動画登録・実行」で動画索引化を完了してから開いてください。
+      </div>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <h2>template.json 設定</h2>
+    <form
+      hx-post="/projects/{{ project_id }}/template/save"
+      hx-target="#template-save-result"
+      hx-swap="innerHTML"
+    >
+      <fieldset>
+        <legend>基本識別と区間</legend>
+        <div class="field-row">
+          <div class="field">
+            <label for="tpl-id">template_id</label>
+            <input id="tpl-id" type="text" name="template_id" class="mono" value="{{ template_doc.template_id }}" required>
+          </div>
+          <div class="field">
+            <label for="tpl-seat" title="target_seat_zone_id">対象席ゾーン</label>
+            <select id="tpl-seat" name="target_seat_zone_id">
+              {% for ws in workstations %}
+                <option value="{{ ws }}" {% if ws == template_doc.target_seat_zone_id %}selected{% endif %}>{{ ws }}</option>
+              {% endfor %}
+            </select>
+          </div>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="tpl-start-sec">開始時刻（秒）</label>
+            <input id="tpl-start-sec" type="number" step="0.05" min="0" name="start_sec" class="mono" value="{{ template_doc.start_sec }}" required>
+          </div>
+          <div class="field">
+            <label for="tpl-end-sec">終了時刻（秒）</label>
+            <input id="tpl-end-sec" type="number" step="0.05" min="0" name="end_sec" class="mono" value="{{ template_doc.end_sec }}" required>
+          </div>
+        </div>
+        <p class="hint">手本サイクル尺: <strong id="tpl-duration-display" class="mono">—</strong></p>
+        <div class="range-bar">
+          <div id="tpl-range-fill" class="range-fill"></div>
+        </div>
+      </fieldset>
+
+      <fieldset>
+        <legend>境界定義（アンカー）と許容伸縮</legend>
+        <p class="hint" style="margin-bottom: 6px;">アンカー: サイクルの開始・終了を一意に判定できる動作の切り替わり点（部品把持・完成品配置など）。</p>
+        <div class="field">
+          <label for="tpl-start-txt">開始動作の説明</label>
+          <textarea id="tpl-start-txt" name="start_event_text" rows="2" required>{{ template_doc.boundary_definition.start_event_text }}</textarea>
+        </div>
+        <div class="field">
+          <label for="tpl-end-txt">終了動作の説明</label>
+          <textarea id="tpl-end-txt" name="end_event_text" rows="2" required>{{ template_doc.boundary_definition.end_event_text }}</textarea>
+        </div>
+        <div class="field-row">
+          <div class="field">
+            <label for="tpl-min-r">最小尺倍率</label>
+            <input id="tpl-min-r" type="number" step="0.05" min="0.2" max="1.0" name="min_ratio" class="mono" value="{{ template_doc.duration_bounds_ratio[0] }}">
+          </div>
+          <div class="field">
+            <label for="tpl-max-r">最大尺倍率</label>
+            <input id="tpl-max-r" type="number" step="0.05" min="1.0" max="4.0" name="max_ratio" class="mono" value="{{ template_doc.duration_bounds_ratio[1] }}">
+          </div>
+        </div>
+      </fieldset>
+
+      <details>
+        <summary>中間ランドマーク設定（任意・15分以上の長サイクル向け）</summary>
+        <div class="field" style="margin-top: 6px;">
+          <textarea name="landmarks_json" rows="6" class="mono">{{ landmarks_json }}</textarea>
+          <p class="hint">空配列 [] のままでも自動ランドマーク抽出で動作します。</p>
+        </div>
+      </details>
+
+      <div class="actions-row" style="margin-top: 10px;">
+        <button type="submit" class="btn btn-primary">template.json を保存</button>
+      </div>
+    </form>
+  </section>
+</div>
+
+<script id="template-segments-data" type="application/json">{{ segments_json | safe }}</script>
+{% endblock %}

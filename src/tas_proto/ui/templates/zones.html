@@ -1,0 +1,112 @@
+{% extends "base.html" %}
+{% block title %}ゾーン描画{% endblock %}
+
+{% block content %}
+<div class="page-bar">
+  <h1>動画静止画上に作業ゾーンを多角形描画</h1>
+  <div class="page-meta">
+    <span>左クリック: 頂点追加 / 頂点ドラッグ: 移動 / 右クリック: 頂点削除</span>
+  </div>
+</div>
+
+<div id="zones-save-result"></div>
+
+<div class="zones-layout">
+  <section class="canvas-stage">
+    <div class="canvas-toolbar">
+      <div class="actions-row">
+        <label for="frame-sec-input">表示フレーム時刻（秒）</label>
+        <input id="frame-sec-input" type="number" step="1" min="0" max="{{ duration_sec }}" value="{{ sample_sec }}" class="mono" style="width: 82px; height: 26px; padding: 2px 6px;">
+        <button type="button" id="btn-load-frame" class="btn btn-sm">静止画を更新</button>
+      </div>
+      <div class="actions-row">
+        <button type="button" id="btn-undo-point" class="btn btn-sm">1点戻す</button>
+        <button type="button" id="btn-clear-points" class="btn btn-sm">頂点クリア</button>
+      </div>
+    </div>
+    <div class="canvas-wrap">
+      <canvas
+        id="zone-canvas"
+        width="960"
+        height="540"
+        data-frame-url="{% if has_video %}/api/projects/{{ project_id }}/frame{% endif %}"
+        data-initial-sec="{{ sample_sec }}"
+      ></canvas>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="actions-row" style="justify-content: space-between; margin-bottom: 8px;">
+      <h2 style="margin: 0;">登録ゾーン一覧</h2>
+      <button type="button" id="btn-add-zone" class="btn btn-sm">+ ゾーン追加</button>
+    </div>
+    <ul id="zone-list" class="zone-list"></ul>
+
+    <fieldset>
+      <legend>選択中ゾーンの属性</legend>
+      <div class="field-row">
+        <div class="field">
+          <label for="z-id">zone_id（英数字）</label>
+          <input id="z-id" type="text" class="mono">
+        </div>
+        <div class="field">
+          <label for="z-name">表示名</label>
+          <input id="z-name" type="text">
+        </div>
+      </div>
+      <div class="field">
+        <label for="z-role">役割（role）</label>
+        <select id="z-role">
+          {% for code, label in role_labels.items() %}
+            <option value="{{ code }}">{{ label }}</option>
+          {% endfor %}
+        </select>
+        <p class="hint">主作業者を追跡する台には workstation を設定します。</p>
+      </div>
+      <div class="field-row">
+        <div class="field">
+          <label for="z-priority">優先度（小ほど高）</label>
+          <input id="z-priority" type="number" step="1" min="1" max="99">
+        </div>
+        <div class="field">
+          <label for="z-dwell" title="min_dwell_sec">最小滞在秒（秒）</label>
+          <input id="z-dwell" type="number" step="0.5" min="0" max="60">
+        </div>
+      </div>
+      <p class="hint">最小滞在秒: 通過者を誤って主作業者と見なさないための連続滞在しきい値です。現在 <strong id="z-point-count" class="mono">0 頂点</strong></p>
+      <div class="actions-row" style="margin-top: 8px;">
+        <button type="button" id="btn-delete-zone" class="btn btn-sm">このゾーンを削除</button>
+      </div>
+    </fieldset>
+
+    <form
+      hx-post="/projects/{{ project_id }}/zones/save"
+      hx-target="#zones-save-result"
+      hx-swap="innerHTML"
+    >
+      <div class="field">
+        <label for="zones-camera-id">camera_id</label>
+        <input id="zones-camera-id" type="text" class="mono" value="{{ zones_doc.camera_id }}">
+      </div>
+      <input type="hidden" id="zones-payload-hidden" name="zones_payload" value="{{ zones_json_str }}">
+      <div class="actions-row" style="margin-top: 10px;">
+        <button type="submit" class="btn btn-primary">zones.json を保存</button>
+      </div>
+    </form>
+
+    <details>
+      <summary>JSON 直接編集（従来互換）</summary>
+      <div class="field" style="margin-top: 6px;">
+        <textarea id="zones-json-text" rows="12" class="mono">{{ zones_json_str }}</textarea>
+      </div>
+      <button type="button" id="btn-apply-json" class="btn btn-sm">JSONをキャンバスへ反映</button>
+    </details>
+  </section>
+</div>
+
+<script id="zones-initial-data" type="application/json">{{ zones_json_str | safe }}</script>
+{% endblock %}
+
+{% block scripts %}
+<script src="/static/zones.js" defer></script>
+{% endblock %}
