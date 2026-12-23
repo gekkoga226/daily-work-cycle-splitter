@@ -284,7 +284,7 @@ tas-extract <timeline.json> --models-dir <モデルディレクトリ> --pose-mo
 
 CUDA Execution Provider が必要です。出力 Parquet の `tas.extract` メタデータにモデル名、ONNX の SHA256、復号版と閾値を記録します。5〜10 fps の RF-DETR 骨格と席状態を別途作成すれば、`tas-refine --fine-states` で境界を精緻化できます。`tas-refine --timeline` の動画再抽出は Body7 を使います。
 
-生成映像での統合検証では 4 サイクル中 1 件の検出にとどまり、受け入れ条件を満たしていません。RTX 5080 実機と実映像では未確認です。既定モデルの切り替えは行っていません。
+新規 ID の重複抑制を試す場合は `--duplicate-mode skeleton --decision-log <検証ログ.jsonl>` を追加します。比較用の `containment` と、既定の `none` も選択できます。抑制を使った生成映像の検証では 4 サイクル中 4 件を検出しました。別人の重なりに対する独立評価、RTX 5080 実機と実映像は未確認です。既定モデルの切り替えは行っていません。
 
 ## 10. ローカル Web UI（htmx + FastAPI）
 

@@ -79,6 +79,7 @@ class RFModels:
         if not all(np.isfinite(a).all() for a in (boxes, scores, xy, conf)):
             raise ValueError('Non-finite RF-DETR output')
         valid = (boxes[:, 2:] > boxes[:, :2]).all(axis=1)
+        self.queries = result['query'][valid]
         return boxes[valid], scores[valid], xy[valid], conf[valid]
 
 
@@ -111,7 +112,12 @@ def frame_rows(models, tracker, frame, steps, idx, part, s, fps):
     points = {}
     for step, _ in steps:
         sec = step / fps
-        ids = tracker.update(boxes, scores, sec)
+        if isinstance(models, RFModels):
+            ids = tracker.update(boxes, scores, sec, xy=all_xy, conf=all_conf,
+                                 queries=models.queries, duplicate_mode=getattr(tracker, 'duplicate_mode', 'none'),
+                                 decision_log=getattr(tracker, 'decision_log', None))
+        else:
+            ids = tracker.update(boxes, scores, sec)
         missing = [i for i in ids if i not in points]
         if missing:
             if isinstance(models, RFModels):
@@ -130,7 +136,7 @@ def frame_rows(models, tracker, frame, steps, idx, part, s, fps):
                        keypoints=points[i])
 
 
-def extract(timeline_path, output, fps, models_dir, pose_model='body7'):
+def extract(timeline_path, output, fps, models_dir, pose_model='body7', duplicate_mode='none', decision_log=None):
     doc = read_json(timeline_path)
     schemas.timeline(doc)
     inputs = [timeline_path, *(timeline_path.parent / s["path"] for s in doc["segments"])]
@@ -142,6 +148,10 @@ def extract(timeline_path, output, fps, models_dir, pose_model='body7'):
         raise ValueError("fps must be finite and positive")
     models = RFModels(models_dir) if pose_model == 'rfdetr' else Models(models_dir)
     tracker = Tracker(max_lost_sec=max(2., 2/fps))
+    if pose_model != 'rfdetr' and (duplicate_mode != 'none' or decision_log is not None):
+        raise ValueError('Duplicate validation is only available for RF-DETR')
+    tracker.duplicate_mode = duplicate_mode
+    tracker.decision_log = decision_log
     gaps = {g["before_file_idx"] for g in doc["recording_gap"]}
     buffer = []
     sampled = rows = 0
@@ -150,7 +160,8 @@ def extract(timeline_path, output, fps, models_dir, pose_model='body7'):
     metadata = dict(schema.metadata or {})
     record = {'pose_model': pose_model, 'tracker_high': 0.5, 'tracker_low': 0.1}
     if pose_model == 'rfdetr':
-        record.update(onnx_sha256=models.sha256, decoder_version='rfdetr-1.13.2-numpy-v1', detection_threshold=0.1)
+        record.update(onnx_sha256=models.sha256, decoder_version='rfdetr-1.13.2-numpy-v1',
+                      detection_threshold=0.1, duplicate_mode=duplicate_mode)
     metadata[b'tas.extract'] = json.dumps(record).encode()
     schema = schema.with_metadata(metadata)
     with staged(output) as temp, pq.ParquetWriter(temp, schema, **schemas.PARQUET_OPTIONS) as writer:
@@ -178,6 +189,24 @@ def main():
     parser.add_argument("--fps", type=float, help="Override the indexed fps (ingest default 2)")
     parser.add_argument("--models-dir", type=Path, default=Path("models"))
     parser.add_argument('--pose-model', choices=('body7', 'rfdetr'), default='body7')
+    parser.add_argument('--duplicate-mode', choices=('none', 'containment', 'skeleton'), default='none')
+    parser.add_argument('--decision-log', type=Path, help='Write RF-DETR new-ID decisions as JSON lines')
     parser.add_argument("--output", type=Path, default=Path("tracks_pose.parquet"))
     args = parser.parse_args()
-    extract(args.timeline, args.output, args.fps, args.models_dir, args.pose_model)
+    if args.decision_log is not None:
+        if args.duplicate_mode == 'none' or args.pose_model != 'rfdetr':
+            parser.error('--decision-log requires RF-DETR and a duplicate mode')
+        doc = read_json(args.timeline)
+        protected = [args.timeline, args.output, args.models_dir / 'rfdetr-keypoint-preview.onnx']
+        protected.extend(args.timeline.parent / s['path'] for s in doc['segments'])
+        if args.decision_log.resolve() in {p.resolve() for p in protected}:
+            parser.error('--decision-log must not overwrite an input or the output')
+    if args.decision_log is None and args.duplicate_mode == 'none':
+        extract(args.timeline, args.output, args.fps, args.models_dir, args.pose_model)
+    else:
+        if args.decision_log is None:
+            extract(args.timeline, args.output, args.fps, args.models_dir, args.pose_model, args.duplicate_mode)
+        else:
+            with args.decision_log.open('w', encoding='utf8') as stream:
+                extract(args.timeline, args.output, args.fps, args.models_dir, args.pose_model, args.duplicate_mode,
+                        lambda row: stream.write(json.dumps(row) + '\n'))
