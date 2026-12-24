@@ -101,10 +101,10 @@ Get-PSDrive -PSProvider FileSystem | Select-Object Name, @{n='空きGB';e={[math
 | 系統 | 使う場面 | 許可が必要なホスト |
 |---|---|---|
 | PyPI | ライブラリの取得 | `pypi.org`、`files.pythonhosted.org` |
-| GitHub | ソースと人物検出モデル（YOLOX-m）の取得 | `github.com`、`release-assets.githubusercontent.com` |
+| GitHub | ソースと人物検出モデル（YOLOX-m）の取得。Python 3.12がないPCではPython本体の取得にも使う | `github.com`、`release-assets.githubusercontent.com` |
 | OpenMMLab | 骨格推定モデル（RTMPose-m Body7）の取得 | `download.openmmlab.com` |
 
-Python 3.12が入っていないPCでは、`uv` がPython本体も取得します。uv 0.11.8での取得元は `releases.astral.sh` です。3系統とは別なので、社内で許可を申請する場合は一緒に伝えてください。
+`uv` の標準設定では、Python本体を `releases.astral.sh` から取得します。このリポジトリでは `pyproject.toml` の設定で取得元をGitHubに変えているため、許可するホストは上の表のとおりです。
 
 次をまとめて貼り付けます。ファイル本体はダウンロードしません。
 
@@ -175,36 +175,18 @@ powershell -ExecutionPolicy Bypass -File .\setup.ps1
 
 | 表示 | 原因 | 対処 |
 |---|---|---|
-| `ffmpeg -version failed` | `setup.ps1` の既知の問題。FFmpegが正常でも、バージョンの読み取り方の都合で止まることがある | 2.2で `ffmpeg -version` が表示されていれば、下の「1段階ずつ実行する方法」に進む |
 | `アクセスが拒否されました。 (os error 5)` | `.cache` 内のファイルを別のソフトが使っている可能性がある | エクスプローラーなどで `.cache` を開いていれば閉じ、同じコマンドを再実行する |
-| `CERTIFICATE_VERIFY_FAILED` | Pythonが配布元の証明書を確認できない | 下の「モデルをcurlで取得する方法」に進む |
+| `CERTIFICATE_VERIFY_FAILED` | Windowsの証明書と `certifi` の証明書一覧のどちらでも配布元の証明書を確認できない | 社内の通信検査が関係している可能性がある。管理者に確認するか、下の「モデルを別のPCから持ち込む方法」に進む |
 | `[ERROR] 必須コマンド ... が PATH に見つかりません` | ソフトが未導入か、導入後にPowerShellを開き直していない | 2.2に戻る |
 | 「スクリプトの実行が無効」など実行ポリシーの表示 | 管理者がスクリプトの実行を制限している | 管理者に確認する |
 
-参考: 検証に使ったRTX 3060のPCでは、上の3つがすべて起きました。`ffmpeg -version failed` は、該当する処理だけを40回試したうちの38回で起きています。
+参考: `アクセスが拒否されました。 (os error 5)` は、検証に使ったRTX 3060のPCでも1回起きました。
 
-**1段階ずつ実行する方法**
+`[INFO] Certificate check failed with the system store; retrying with certifi.` と出ても、続けて `[OK]` で始まる行が出れば正常です。1回目の証明書の確認に失敗し、別の証明書一覧で確認できたことを示します。
 
-`setup.ps1` の3〜5段階目に当たる処理を直接実行します。1行ごとに結果を確かめてください。
+**モデルを別のPCから持ち込む方法**
 
-```powershell
-$env:UV_CACHE_DIR = "$PWD\.cache\uv"
-uv sync --frozen
-.\.venv\Scripts\python.exe .\scripts\fetch_models.py
-.\.venv\Scripts\python.exe .\scripts\smoke_test.py
-```
-
-**モデルをcurlで取得する方法**
-
-人物検出モデルの取得で証明書のエラーが出たときに使います。証明書の確認は有効なままです。
-
-```powershell
-curl.exe -fL --retry 3 -o .\models\yolox_m_coco.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_m.onnx
-.\.venv\Scripts\python.exe .\scripts\fetch_models.py
-.\.venv\Scripts\python.exe .\scripts\smoke_test.py
-```
-
-`fetch_models.py` はハッシュが一致したファイルを再ダウンロードせず、`[SKIP] Already present and verified` と表示します。骨格推定モデルの側で同じエラーが出たときは、8.1の表のファイルを別のPCから持ち込みます。
+8.1の表のモデル2点を別のPCで取得し、`models` フォルダーに置いてから、3.2のコマンドを再実行します。`fetch_models.py` はハッシュが一致したファイルを再ダウンロードせず、`[SKIP] Already present and verified` と表示します。
 
 ### 3.4 スモークテストの結果を保存する
 
@@ -413,6 +395,7 @@ cd dwcs-rfdetr
 Copy-Item ..\daily-work-cycle-splitter\models\*.onnx .\models
 Copy-Item C:\work\ref\rfdetr-keypoint-preview.onnx .\models
 $env:UV_CACHE_DIR = 'C:\work\daily-work-cycle-splitter\.cache\uv'
+$env:UV_PYTHON_INSTALL_MIRROR = 'https://github.com/astral-sh/python-build-standalone/releases/download'
 uv sync --frozen
 ```
 
@@ -514,6 +497,7 @@ $rf = @('--models-dir','.\models','--pose-model','rfdetr','--duplicate-mode','sk
 ```powershell
 $kit = 'C:\work\offline-kit'
 New-Item -ItemType Directory $kit -Force | Out-Null
+$env:UV_PYTHON_INSTALL_MIRROR = 'https://github.com/astral-sh/python-build-standalone/releases/download'
 git archive --format=zip -o "$kit\src.zip" HEAD
 uv export --frozen --no-emit-project --no-header -q -o "$kit\requirements.txt"
 uv tool run --python 3.12 pip download --no-deps --require-hashes --only-binary ":all:" -r "$kit\requirements.txt" -d "$kit\wheels"
@@ -602,7 +586,7 @@ Get-Content .\runs\5080-check\env.txt -Encoding UTF8
 | Windowsの版 | 記入 |
 | git / uv / FFmpeg の版 | 記入 |
 | コミット番号 | 記入 |
-| 導入方法 | setup.ps1 / 1段階ずつ / オフライン |
+| 導入方法 | setup.ps1 / オフライン |
 
 ## 接続可否（2.4の番号）
 | 接続先 | 結果 |
@@ -687,7 +671,7 @@ uv sync --frozen
 
 | 表示 | 対処 |
 |---|---|
-| `CERTIFICATE_VERIFY_FAILED` | 3.3の「モデルをcurlで取得する方法」を使う |
+| `CERTIFICATE_VERIFY_FAILED` | 3.3の「モデルを別のPCから持ち込む方法」を使う |
 | `timed out`、`getaddrinfo failed` | 2.4の接続確認をやり直す。塞がれていれば別のPCから持ち込む |
 | `sha256 mismatch`、`size mismatch` | ファイルが途中で切れたか、別のファイルになっている。該当ファイルを別名に変えてから取得し直す |
 

@@ -176,7 +176,7 @@ ffprobe -version
 </tr>
 <tr>
 <td>GitHub</td>
-<td>ソースと人物検出モデル（YOLOX-m）の取得</td>
+<td>ソースと人物検出モデル（YOLOX-m）の取得。Python 3.12がないPCではPython本体の取得にも使う</td>
 <td><code>github.com</code>、<code>release-assets.githubusercontent.com</code></td>
 </tr>
 <tr>
@@ -186,7 +186,7 @@ ffprobe -version
 </tr>
 </tbody>
 </table></div>
-<p>Python 3.12が入っていないPCでは、<code>uv</code> がPython本体も取得します。uv 0.11.8での取得元は <code>releases.astral.sh</code> です。3系統とは別なので、社内で許可を申請する場合は一緒に伝えてください。</p>
+<p><code>uv</code> の標準設定では、Python本体を <code>releases.astral.sh</code> から取得します。このリポジトリでは <code>pyproject.toml</code> の設定で取得元をGitHubに変えているため、許可するホストは上の表のとおりです。</p>
 <p>次をまとめて貼り付けます。ファイル本体はダウンロードしません。</p>
 <div class="cmd"><button type="button">コピー</button><pre><code>$urls = @(
   'https://pypi.org/simple/onnxruntime-gpu/',
@@ -270,19 +270,14 @@ git rev-parse HEAD
 </thead>
 <tbody>
 <tr>
-<td><code>ffmpeg -version failed</code></td>
-<td><code>setup.ps1</code> の既知の問題。FFmpegが正常でも、バージョンの読み取り方の都合で止まることがある</td>
-<td>2.2で <code>ffmpeg -version</code> が表示されていれば、下の「1段階ずつ実行する方法」に進む</td>
-</tr>
-<tr>
 <td><code>アクセスが拒否されました。 (os error 5)</code></td>
 <td><code>.cache</code> 内のファイルを別のソフトが使っている可能性がある</td>
 <td>エクスプローラーなどで <code>.cache</code> を開いていれば閉じ、同じコマンドを再実行する</td>
 </tr>
 <tr>
 <td><code>CERTIFICATE_VERIFY_FAILED</code></td>
-<td>Pythonが配布元の証明書を確認できない</td>
-<td>下の「モデルをcurlで取得する方法」に進む</td>
+<td>Windowsの証明書と <code>certifi</code> の証明書一覧のどちらでも配布元の証明書を確認できない</td>
+<td>社内の通信検査が関係している可能性がある。管理者に確認するか、下の「モデルを別のPCから持ち込む方法」に進む</td>
 </tr>
 <tr>
 <td><code>[ERROR] 必須コマンド ... が PATH に見つかりません</code></td>
@@ -296,21 +291,10 @@ git rev-parse HEAD
 </tr>
 </tbody>
 </table></div>
-<p>参考: 検証に使ったRTX 3060のPCでは、上の3つがすべて起きました。<code>ffmpeg -version failed</code> は、該当する処理だけを40回試したうちの38回で起きています。</p>
-<p><strong>1段階ずつ実行する方法</strong></p>
-<p><code>setup.ps1</code> の3〜5段階目に当たる処理を直接実行します。1行ごとに結果を確かめてください。</p>
-<div class="cmd"><button type="button">コピー</button><pre><code>$env:UV_CACHE_DIR = &quot;$PWD\.cache\uv&quot;
-uv sync --frozen
-.\.venv\Scripts\python.exe .\scripts\fetch_models.py
-.\.venv\Scripts\python.exe .\scripts\smoke_test.py
-</code></pre></div>
-<p><strong>モデルをcurlで取得する方法</strong></p>
-<p>人物検出モデルの取得で証明書のエラーが出たときに使います。証明書の確認は有効なままです。</p>
-<div class="cmd"><button type="button">コピー</button><pre><code>curl.exe -fL --retry 3 -o .\models\yolox_m_coco.onnx https://github.com/Megvii-BaseDetection/YOLOX/releases/download/0.1.1rc0/yolox_m.onnx
-.\.venv\Scripts\python.exe .\scripts\fetch_models.py
-.\.venv\Scripts\python.exe .\scripts\smoke_test.py
-</code></pre></div>
-<p><code>fetch_models.py</code> はハッシュが一致したファイルを再ダウンロードせず、<code>[SKIP] Already present and verified</code> と表示します。骨格推定モデルの側で同じエラーが出たときは、8.1の表のファイルを別のPCから持ち込みます。</p>
+<p>参考: <code>アクセスが拒否されました。 (os error 5)</code> は、検証に使ったRTX 3060のPCでも1回起きました。</p>
+<p><code>[INFO] Certificate check failed with the system store; retrying with certifi.</code> と出ても、続けて <code>[OK]</code> で始まる行が出れば正常です。1回目の証明書の確認に失敗し、別の証明書一覧で確認できたことを示します。</p>
+<p><strong>モデルを別のPCから持ち込む方法</strong></p>
+<p>8.1の表のモデル2点を別のPCで取得し、<code>models</code> フォルダーに置いてから、3.2のコマンドを再実行します。<code>fetch_models.py</code> はハッシュが一致したファイルを再ダウンロードせず、<code>[SKIP] Already present and verified</code> と表示します。</p>
 <h3 id="s3-4">3.4 スモークテストの結果を保存する</h3>
 <p>スモークテストは、人が映っていない10秒の動画を作り、2つのモデルに300フレームを通す試験です。結果をファイルに残します。</p>
 <div class="cmd"><button type="button">コピー</button><pre><code>.\.venv\Scripts\python.exe .\scripts\smoke_test.py --json-out .\runs\5080-check\smoke.json
@@ -566,6 +550,7 @@ cd dwcs-rfdetr
 Copy-Item ..\daily-work-cycle-splitter\models\*.onnx .\models
 Copy-Item C:\work\ref\rfdetr-keypoint-preview.onnx .\models
 $env:UV_CACHE_DIR = 'C:\work\daily-work-cycle-splitter\.cache\uv'
+$env:UV_PYTHON_INSTALL_MIRROR = 'https://github.com/astral-sh/python-build-standalone/releases/download'
 uv sync --frozen
 </code></pre></div>
 <h3 id="s7-2">7.2 モデルのハッシュを照合する</h3>
@@ -735,6 +720,7 @@ $rf = @('--models-dir','.\models','--pose-model','rfdetr','--duplicate-mode','sk
 <p>準備用PCにもgitとuvが必要です。GPUは要りません。3.1でソースを取得し、<code>daily-work-cycle-splitter</code> フォルダーで実行します。</p>
 <div class="cmd"><button type="button">コピー</button><pre><code>$kit = 'C:\work\offline-kit'
 New-Item -ItemType Directory $kit -Force | Out-Null
+$env:UV_PYTHON_INSTALL_MIRROR = 'https://github.com/astral-sh/python-build-standalone/releases/download'
 git archive --format=zip -o &quot;$kit\src.zip&quot; HEAD
 uv export --frozen --no-emit-project --no-header -q -o &quot;$kit\requirements.txt&quot;
 uv tool run --python 3.12 pip download --no-deps --require-hashes --only-binary &quot;:all:&quot; -r &quot;$kit\requirements.txt&quot; -d &quot;$kit\wheels&quot;
@@ -803,7 +789,7 @@ Get-Content .\runs\5080-check\env.txt -Encoding UTF8
 | Windowsの版 | 記入 |
 | git / uv / FFmpeg の版 | 記入 |
 | コミット番号 | 記入 |
-| 導入方法 | setup.ps1 / 1段階ずつ / オフライン |
+| 導入方法 | setup.ps1 / オフライン |
 
 ## 接続可否（2.4の番号）
 | 接続先 | 結果 |
@@ -887,7 +873,7 @@ uv sync --frozen
 <tbody>
 <tr>
 <td><code>CERTIFICATE_VERIFY_FAILED</code></td>
-<td>3.3の「モデルをcurlで取得する方法」を使う</td>
+<td>3.3の「モデルを別のPCから持ち込む方法」を使う</td>
 </tr>
 <tr>
 <td><code>timed out</code>、<code>getaddrinfo failed</code></td>
