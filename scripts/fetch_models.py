@@ -1,6 +1,6 @@
 """Fetch and verify ONNX model weights defined in models/manifest.json.
 
-Uses only Python standard library so it works reliably in any environment.
+Uses only the Python standard library, plus certifi when it is installed.
 """
 
 from __future__ import annotations
@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 import shutil
+import ssl
 import sys
 import tempfile
 import time
@@ -49,6 +50,27 @@ def verify_file(path: Path, expected_sha256: str, expected_size: int | None = No
     return True, f"ok ({actual_size:,} bytes, sha256={actual_sha[:16]}...)"
 
 
+def open_url(req: urllib.request.Request, timeout: int) -> Any:
+    """Open a URL, checking certificates again with certifi if the default store fails.
+
+    On Windows the store can hold both a root CA and a cross-signed copy of it. Which one
+    OpenSSL uses varies per process, so a valid site may fail verification at random.
+    Verification stays enabled in both attempts.
+    """
+    try:
+        return urllib.request.urlopen(req, timeout=timeout)
+    except urllib.error.URLError as exc:
+        if not isinstance(exc.reason, ssl.SSLCertVerificationError):
+            raise
+        try:
+            import certifi
+        except ImportError:
+            raise exc from None
+        print("  [INFO] Certificate check failed with the system store; retrying with certifi.", flush=True)
+        context = ssl.create_default_context(cafile=certifi.where())
+        return urllib.request.urlopen(req, timeout=timeout, context=context)
+
+
 def download_file(url: str, dest: Path, retries: int = 3, timeout: int = 60) -> None:
     last_err: Exception | None = None
     for attempt in range(1, retries + 1):
@@ -57,7 +79,7 @@ def download_file(url: str, dest: Path, retries: int = 3, timeout: int = 60) -> 
                 url,
                 headers={"User-Agent": "tas-proto-fetch-models/1.0"},
             )
-            with urllib.request.urlopen(req, timeout=timeout) as resp:
+            with open_url(req, timeout) as resp:
                 total_hdr = resp.headers.get("Content-Length")
                 total_bytes = int(total_hdr) if total_hdr and total_hdr.isdigit() else None
                 downloaded = 0

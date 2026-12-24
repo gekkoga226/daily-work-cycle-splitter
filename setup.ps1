@@ -91,8 +91,10 @@ $uvVer = (& $uvPath --version) 2>&1
 if ($LASTEXITCODE -ne 0) { throw "uv --version failed: $uvVer" }
 Write-Host "[OK] uv       : $uvVer"
 
-$ffmpegVer = (& $ffmpegPath -version | Select-Object -First 1)
+# Select-Object -First は途中でパイプラインを止め、ffmpeg の終了コードが -1 になるため、全出力を受け取ってから先頭行を使う
+$ffmpegOut = @(& $ffmpegPath -version)
 if ($LASTEXITCODE -ne 0) { throw "ffmpeg -version failed" }
+$ffmpegVer = $ffmpegOut | Select-Object -First 1
 Write-Host "[OK] ffmpeg   : $ffmpegVer"
 Write-Host "[OK] ffprobe  : $ffprobePath"
 
