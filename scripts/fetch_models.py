@@ -147,6 +147,9 @@ def process_model(
         temp_base.mkdir(parents=True, exist_ok=True)
 
     url = entry["source_url"]
+    if not url:
+        print('  [FAIL] Distribution URL is not defined; place the model locally and use --verify-only.')
+        return False
     archive_type = entry.get("archive_type", "raw")
     print(f"  Source URL: {url}")
 
@@ -264,6 +267,8 @@ def main(argv: list[str] | None = None) -> int:
         if missing_ids:
             print(f"[ERROR] Unknown model id(s): {', '.join(sorted(missing_ids))}", file=sys.stderr)
             return 1
+    else:
+        models = [m for m in models if m.get('source_url')]
 
     if not models:
         print("[ERROR] No models selected from manifest.", file=sys.stderr)

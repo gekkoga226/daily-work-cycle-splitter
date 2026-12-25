@@ -33,6 +33,16 @@
       "code_license": "Apache-2.0",
       "local_verification_only": true,
       "license_notice": "【ローカル検証限定】OpenMMLab 公式 Body7 複合データセット学習済み重み。複合データセットに非商用条件が混在する可能性があるため、ローカル技術検証に限って使用してください。本番運用や再配布には、その用途で利用できるモデルを選び、利用条件を確認してください。"
+    },
+    {
+      "id": "rfdetr_keypoint_preview",
+      "role": "person_detector_and_pose_estimator",
+      "filename": "rfdetr-keypoint-preview.onnx",
+      "source_url": null,
+      "size_bytes": 145070504,
+      "sha256": "cd5f7ddd59553d28ae9828e48588a466a413694df6df94ad00e9b831ac301433",
+      "local_verification_only": true,
+      "license_notice": "検証用のローカル配置のみ。配布URLは未定。"
     }
   ]
 }
