@@ -46,6 +46,8 @@ module-name = "tas_proto"
 module-root = "src"
 
 [tool.uv]
+# Fetch Python itself from GitHub Releases, not releases.astral.sh, so setup only needs PyPI, GitHub and OpenMMLab.
+python-install-mirror = "https://github.com/astral-sh/python-build-standalone/releases/download"
 environments = [
     "sys_platform == 'win32' and platform_machine == 'AMD64'",
     "sys_platform == 'linux' and platform_machine == 'x86_64'",
