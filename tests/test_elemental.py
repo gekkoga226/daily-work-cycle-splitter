@@ -20,7 +20,7 @@ LABELS = {"unknown": "Not visible", "waiting": "A pause", "walking": "Walking", 
 
 def observation(spans, pass_index=0, zoom=False, hands=None):
     return Observation(Window(0, 10, 0, 10, 10 if zoom else 2, pass_index),
-                       "argon" if pass_index else "flash", zoom, spans, hands or {})
+                       Settings.argon_model if pass_index else Settings.flash_model, zoom, spans, hands or {})
 
 
 def test_fixed_integration_rejects_disagreement_and_keeps_short_rework():
@@ -34,6 +34,8 @@ def test_fixed_integration_rejects_disagreement_and_keeps_short_rework():
     assert as_intervals(resolved) == [(0, 3, "waiting"), (3, 4, "rework"), (4, 9, "waiting"), (9, 10, "unknown")]
     unresolved = integrate([flash, argon, zoom_flash, zoom_argon], 10, .7)
     assert unresolved[1]["label"] == "unknown" and unresolved[1]["needs_review"]
+    no_flash_check = integrate([flash, argon, zoom_argon], 10, .7)
+    assert no_flash_check[1]["label"] == "unknown" and no_flash_check[1]["needs_review"]
 
 
 def test_grouping_requests_preserves_both_sides_of_short_action_and_samples_elsewhere():

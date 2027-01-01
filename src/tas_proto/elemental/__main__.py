@@ -107,9 +107,10 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
         read_stage("argon_checks", [(settings.argon_model, zooms[index]) for index in sorted(selected)], argon)
 
         combined = coarse + flashes + argon
-        main = integrate(combined, duration, settings.min_confidence)
+        main = integrate(combined, duration, settings.min_confidence, argon_model=settings.argon_model)
         micro = sorted([row for hand in ("left", "right")
-                        for row in integrate(combined, duration, settings.min_confidence, hand)],
+                        for row in integrate(combined, duration, settings.min_confidence, hand,
+                                             argon_model=settings.argon_model)],
                        key=lambda row: (row["start_s"], row["hand"]))
         audits = [{"start_s": check.start, "end_s": check.end, "finish_reason": flash.finish_reason,
                    "new_transition_times_s": [b.start for a, b in zip(flash.main, flash.main[1:])

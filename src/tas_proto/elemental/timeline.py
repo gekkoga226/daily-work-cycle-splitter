@@ -25,12 +25,12 @@ class Check:
     audit: bool = False
 
 
-def resolve(active, threshold: float) -> tuple[str, str, str]:
+def resolve(active, threshold: float, argon_model: str) -> tuple[str, str, str]:
     coarse_by_pass = {}
     zoom = []
     for span, observation, owned in active:
         if observation.zoom:
-            zoom.append(span)
+            zoom.append((span, observation.model))
         else:
             source = observation.window.pass_index
             current = coarse_by_pass.get(source)
@@ -39,9 +39,9 @@ def resolve(active, threshold: float) -> tuple[str, str, str]:
             elif owned == current[0]:
                 current[1].append(span)
     coarse = [span for _, spans in coarse_by_pass.values() for span in spans]
-    usable_zoom = [span for span in zoom if span.confidence >= threshold]
+    usable_zoom = [(span, model) for span, model in zoom if span.confidence >= threshold]
     usable_coarse = [span for span in coarse if span.confidence >= threshold]
-    zoom_labels = {span.label for span in usable_zoom}
+    zoom_labels = {span.label for span, _ in usable_zoom}
     coarse_labels = {span.label for span in usable_coarse}
     if len(zoom_labels) == 1 and "unknown" not in zoom_labels:
         label = next(iter(zoom_labels))
@@ -49,7 +49,12 @@ def resolve(active, threshold: float) -> tuple[str, str, str]:
         # it. If all clear coarse views contradict it, leave that interval open.
         if coarse_labels - {"unknown"} and label not in coarse_labels:
             return "unknown", "", ""
-        agreed = [span for span in usable_zoom + usable_coarse if span.label == label]
+        # A lone Argon close-up can corroborate a clear coarse result, but cannot
+        # decide a disagreement when the Flash close-up failed or was uncertain.
+        if all(model == argon_model for _, model in usable_zoom) and coarse_labels != {label}:
+            return "unknown", "", ""
+        detailed = [span for span, _ in usable_zoom]
+        agreed = [span for span in detailed + usable_coarse if span.label == label]
     elif not zoom and len(coarse_labels) == 1 and "unknown" not in coarse_labels:
         label = next(iter(coarse_labels))
         agreed = usable_coarse
@@ -60,7 +65,7 @@ def resolve(active, threshold: float) -> tuple[str, str, str]:
 
 
 def integrate(observations: list[Observation], duration: float, threshold: float,
-              hand: str | None = None) -> list[dict]:
+              hand: str | None = None, *, argon_model: str = Settings.argon_model) -> list[dict]:
     events = defaultdict(list)
     events[0.0], events[duration] = [], []
     records = []
@@ -95,7 +100,7 @@ def integrate(observations: list[Observation], duration: float, threshold: float
         midpoint = (start + end) / 2
         evidence = [(span, observation, observation.window.core_start <= midpoint < observation.window.core_end)
                     for identifier in sorted(active) for span, observation in [records[identifier]]]
-        label, obj, position = resolve(evidence, threshold)
+        label, obj, position = resolve(evidence, threshold, argon_model)
         row = {"start_s": start, "end_s": end, "label": label, "needs_review": label == "unknown"}
         if hand:
             row.update(hand=hand, object=obj, position=position)
