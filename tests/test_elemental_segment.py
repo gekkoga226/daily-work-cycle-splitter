@@ -7,7 +7,7 @@ import pytest
 
 from tas_proto.elemental.__main__ import plan, run
 from tas_proto.elemental.config import Settings, load_settings
-from tas_proto.elemental.gemini import BudgetedGemini, BudgetStop
+from tas_proto.elemental.gemini import BudgetedGemini, BudgetStop, estimate_input_tokens
 from tas_proto.elemental.observe import Observation, Span
 from tas_proto.elemental.segment import Split, argon_windows, coarse_windows, segment_anomalies
 
@@ -21,6 +21,9 @@ class SegmentVertex:
 
     def prepare(self):
         pass
+
+    def verified_token_bounds(self, model, body, video, frames):
+        return estimate_input_tokens(frames, body), body["generation"]["maxOutputTokens"]
 
     def generate(self, model, body, video):
         fps = body["video"]["videoMetadata"]["fps"]
@@ -120,3 +123,59 @@ def test_segment_anomalies_require_visible_argon_transition_and_record_failures(
     ]
     assert segment_anomalies([Split(coarse, None, "INVALID_SPLIT")], [left], settings)[0]["reason"] == (
         "flash_split_unavailable")
+
+
+@pytest.mark.parametrize(("right_cut", "middle"), [
+    (42, [(39, 42, "unknown")]),
+    (40, []),
+])
+def test_segment_reconciles_transition_as_a_pair(tmp_path, monkeypatch, right_cut, middle):
+    settings = Settings(mode="segment")
+    video = tmp_path / "input.mp4"
+    video.touch()
+    output = tmp_path / "output"
+    monkeypatch.setattr("tas_proto.elemental.__main__.propose_split",
+                        lambda video, source, window, *args: Split(window, 40, "STOP"))
+
+    def observe(video, source, window, model, *args):
+        cut = right_cut if window.start else 39
+        before, after = (.8, .95) if window.start else (.95, .8)
+        return Observation(window, model, False, [
+            Span(window.start, cut, "waiting", before), Span(cut, window.end, "walking", after),
+        ], {"left": [], "right": []})
+
+    monkeypatch.setattr("tas_proto.elemental.__main__.observe", observe)
+    run(video, LABELS, output, tmp_path / "cache", settings, 80, gemini=object())
+    rows = json.loads((output / "timeline.json").read_text())["main"]
+    assert rows[0]["start_s"] == 0 and rows[-1]["end_s"] == 80
+    assert rows[0]["label"] == "waiting" and rows[-1]["label"] == "walking"
+    assert all(a["end_s"] == b["start_s"] for a, b in zip(rows, rows[1:]))
+    assert [(r["start_s"], r["end_s"], r["label"]) for r in rows[1:-1]] == middle
+    anomalies = json.loads((output / "segment_anomalies.json").read_text())
+    if middle:
+        assert rows[1]["needs_review"]
+        assert any(r.get("start_s") == 39 and r.get("end_s") == 42 and r["needs_review"] for r in anomalies)
+    else:
+        assert 39 <= rows[0]["end_s"] <= 40
+        assert anomalies == []
+
+
+def test_segment_marks_unsupported_reversal_at_seam(tmp_path, monkeypatch):
+    settings = Settings(mode="segment")
+    video = tmp_path / "input.mp4"
+    video.touch()
+    output = tmp_path / "output"
+    monkeypatch.setattr("tas_proto.elemental.__main__.propose_split",
+                        lambda video, source, window, *args: Split(window, 40, "STOP"))
+
+    def observe(video, source, window, model, *args):
+        main = ([Span(0, 39, "waiting"), Span(39, 40, "walking")] if not window.start else
+                [Span(40, 42, "waiting"), Span(42, 80, "walking")])
+        return Observation(window, model, False, main, {"left": [], "right": []})
+
+    monkeypatch.setattr("tas_proto.elemental.__main__.observe", observe)
+    run(video, LABELS, output, tmp_path / "cache", settings, 80, gemini=object())
+    rows = json.loads((output / "timeline.json").read_text())["main"]
+    assert [r["label"] for r in rows] == ["waiting", "unknown", "walking"]
+    assert any(r["reason"] == "unsupported_merged_reversal"
+               for r in json.loads((output / "segment_anomalies.json").read_text()))

@@ -294,18 +294,16 @@ uv run tas-ui
 
 1サイクル分の動画を渡すと、作業の切り替わりを検出し、各区間に作業名を付けます。手や物の観測にはGeminiを使います。FFmpegは音声を外し、画像を等間隔に取り出して番号を付けます。
 
+現在のVertex AI接続では、要求ごとのトークン数の上限を確認できないため、新規送信は認証前に停止します。以下の手順でローカルの見積もりを実行できます。
+
 ### 準備
 
-1. Python 3.12、FFmpeg、Google Cloud CLIを用意します。FFmpegは `ffprobe` と `drawtext` フィルターを含むものを使ってください。このコマンドの実行にGPUは不要です。
-2. Vertex AI APIを利用できる社内のGoogle Cloudプロジェクトと、推論を実行できる権限を管理者に確認します。社内で承認された方法でADC（Application Default Credentials）を設定してください。手元のアカウントで試す場合は `gcloud auth application-default login` を使います。組織から認証用ファイルを指定された場合は、リポジトリ外に置いて `GOOGLE_APPLICATION_CREDENTIALS` にパスを設定し、`TAS_AUTH` に `adc-file` を指定します。 [Google Cloudの認証手順](https://cloud.google.com/docs/authentication/provide-credentials-adc)
-3. `examples/elemental-labels.json` をコピーし、工程に合わせて作業名と開始条件を書きます。`unknown`（未知）、`waiting`（待機）、`walking`（歩行）、`rework`（手直し）は残してください。モデルはこのファイルの作業名から選びます。
-4. PowerShellで作業フォルダを開き、次の環境変数を設定します。`.env.example` に設定名が載っています。環境変数はシェルで設定してください。
+1. Python 3.12とFFmpegを用意します。FFmpegは `ffprobe` と `drawtext` フィルターを含むものを使ってください。このコマンドの実行にGPUは不要です。
+2. `examples/elemental-labels.json` をコピーし、工程に合わせて作業名と開始条件を書きます。`unknown`（未知）、`waiting`（待機）、`walking`（歩行）、`rework`（手直し）は残してください。モデルはこのファイルの作業名から選びます。
+3. PowerShellで作業フォルダを開き、次の環境変数を設定します。`.env.example` にその他の設定名が載っています。
 
 ```powershell
 $env:PYTHONPATH = Join-Path (Get-Location) 'src'
-$env:TAS_PROJECT = '<社内のプロジェクトID>'
-$env:TAS_LOCATION = 'global'
-$env:TAS_AUTH = 'adc'  # 組織指定の認証ファイルを使う場合は 'adc-file'
 ```
 
 ### 見積もりと実行
@@ -318,19 +316,21 @@ python -m tas_proto.elemental 'D:\videos\cycle.mp4' `
   --tier standard --limit-seconds 60 --plan
 ```
 
-`runs/elemental-standard/plan.json` の金額を確認し、送信が認められた映像で `--plan` を外して実行します。別の水準を試すときは出力先を変え、`--cache-dir` は共通にします。既定の `runs/elemental-cache` には画像と応答が保存され、設定と素材が同じ要求を再利用します。映像、ラベルの正解CSV、実行結果、認証情報は公開リポジトリに置かないでください。
+`runs/elemental-standard/plan.json` で見積もりを確認できます。既定の `runs/elemental-cache` には画像と応答が保存され、設定と素材が同じ要求を再利用します。映像、ラベルの正解CSV、実行結果、認証情報は公開リポジトリに置かないでください。
 
 ### 観測の設定
 
 | 水準 | 全編の観測 | 候補の見直し |
 | --- | --- | --- |
 | `cheap` | Flashで1回 | 難しい候補を優先し、候補窓の最大約3割をFlashで確認 |
-| `standard`（既定） | Flashで2回 | Flashで全件を確認し、信頼度が低い箇所や結果が割れた箇所のうち最大約2割をArgonにも送信 |
+| `standard`（既定） | Flashで2回 | Flashで全件を確認し、判定が難しい窓を優先してArgonでも見直す |
 | `full` | FlashとArgonで各1回 | `standard` と同様 |
 
 全編は既定で毎秒2枚です。`TAS_FPS=4` で毎秒4枚にできます。120秒ごとの担当区間に前後12秒を足します。2回目は区間の切れ目と画像を取る時刻をずらします。画像のずれは既定で0.25秒で、`TAS_SECOND_OFFSET_S=0.125` に変更できます。`TAS_SECOND_OBSERVATION=false` で、`standard` は1回になり、`full` は両モデルで同じ時刻の画像を見ます。
 
 見直し窓は最大10秒です。毎秒10枚で全景と手元の拡大を同時に見ます。近い候補は同じ窓に入れ、切り替わりは個別に記録します。候補がなかった10秒区間も一部を見直します。抜き取る割合は `TAS_AUDIT_FRACTION` で指定でき、既定は0.08です。0にすると抜き取りを止めます。
+
+Argonで見直す上限は、候補を含む窓の総数に既定の20%を掛け、端数を切り上げて求めます。候補のない抜き取り窓は分母から外します。例えば候補を含む窓が11件なら、上限は3件です。
 
 Flashは `gemini-3.8-flash`、Argonは `gemini-4-argon` です。既定はVertex AIの `global` とADCです。モデルIDは `TAS_FLASH_MODEL` と `TAS_ARGON_MODEL` で指定でき、変更先に対応する単価も必要です。Argonは `global` で実行します。Argonの提供先に日本の拠点はありません。国内処理が必須の映像を扱うときは、管理者とFlashの処理先を確認してください。 [Flashの提供地域](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)・[Argonの提供地域](https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon)
 
@@ -353,15 +353,17 @@ python -m tas_proto.elemental 'D:\videos\cycle.mp4' `
 | `TAS_SEGMENT_OVERLAP_S` | 30秒（隣接する入力の重なり全体） |
 | `TAS_SEGMENT_MAX_S` | 1,800秒（重なりを含む1回の入力上限） |
 
-隣り合う観測で同じ作業の時刻が1フレーム以内に収まれば、信頼度が高い方の境界を採ります。観測窓の端で途切れた境界には隣の観測で見えた時刻を使います。
+隣り合う観測で切り替わり前後の作業名が一致し、時刻の差が1フレーム以内なら、前の作業の終了と次の作業の開始に同じ時刻を使います。差がそれより大きい範囲や、もとの観測で裏付けられない往復は `unknown` にします。観測窓の端で途切れた境界には隣の観測で見えた時刻を使います。
 
-確認用の出力は、分割候補を記録する `flash_splits.json`、Argonの観測を記録する `argon_segments.json`、要確認箇所を記録する `segment_anomalies.json` です。Flashが示した分割時刻の近くでArgonが切り替わりを検出できなかった場合は、要確認として記録します。
+確認用の出力は、分割候補を記録する `flash_splits.json`、Argonの観測を記録する `argon_segments.json`、要確認箇所を記録する `segment_anomalies.json` です。切り替わり時刻の不一致、統合で生じた往復、Flashの分割時刻の近くでArgonが切り替わりを検出できなかった箇所を要確認として記録します。
 
-区間分析の `plan.json` の `reservation_usd` は、Flashが各窓に分割点を1つ返す場合まで見込んだ予約額です。重なり、出力上限、推論分を含みます。予算内に収まる範囲を `--limit-seconds` で指定してから、`--plan` を外してください。
+区間分析の `plan.json` の `reservation_usd` は、Flashが各窓に分割点を1つ返す場合まで見込んだ計画用の試算です。重なりと、出力や推論に使うトークンの想定を含みます。
 
 ### 結果を読む
 
 `run.json` の `status` が `completed` なら、`timeline.csv` と `timeline.json` が完成しています。主タイムラインは映像の全区間を覆います。観測が食い違って決められない区間には `unknown` と `needs_review` を付けます。左右の手の短い動きは `micro_events.csv` と `timeline.json` に載ります。Argonの回答も他の観測と照合します。`audit.json` には、候補のなかった窓で見つけた切り替わりを記録します。これは見落としの調査に使う記録です。
+
+途中で失敗すると、`run.json` に `stopped` と停止理由を記録します。
 
 正解CSVに `start_s,end_s,label` を用意します。時刻は動画の先頭からの秒数で、作業名はモデルに渡したものとそろえます。
 
@@ -374,7 +376,9 @@ python -m tas_proto.elemental.evaluate --truth 'D:\data\truth.csv' `
 
 ### 費用の上限と80分の目安
 
-各要求の前に、動画・指示文・出力のトークン上限をもとに費用を見積もります。`TAS_BUDGET_JPY` を `TAS_JPY_PER_USD` で米ドルに換算し、`TAS_BUDGET_USD` と比べて低い方を適用します。既定はそれぞれ1,000円、1ドル165円、6.50ドルです。差し引きには、キャッシュ先のSQLiteに記録した推定費用と、応答が途切れて利用量を確認できなかった要求の見積額を含めます。同じ予算で複数の水準を試すときは、必ず同じ `--cache-dir` を使ってください。ログには応答で確認したトークン数と、割引を見込まない推定額を出します。請求書の金額は為替、税、割引などで変わります。 [Vertex AIの料金表](https://cloud.google.com/model-garden/pricing)
+トークンはモデルの使用量を数える単位です。区間分析の計画では、画像1枚あたり1,120トークンを見積もりに使います。送信前に費用を確保するには、画像や指示文を含む入力と、推論を含む出力の両方について、確認できるトークン数の上限が必要です。
+
+`TAS_BUDGET_JPY` を `TAS_JPY_PER_USD` で米ドルに換算し、`TAS_BUDGET_USD` と比べて低い方を適用します。既定はそれぞれ1,000円、1ドル165円、6.50ドルです。応答から入力と出力の使用量を確定できないときは、キャッシュ先のSQLiteに確保した額を残します。同じ費用記録では再送と新規送信を止めます。同じ予算の記録には共通の `--cache-dir` を使います。ログに出る金額は使用量と単価表に基づく推定額です。請求額は為替、税、割引などでも変わります。 [Vertex AIの料金表](https://cloud.google.com/model-garden/pricing)
 
 | 水準 | AstraクロスレビューのBatch試算 | OpusクロスレビューのBatch試算 | 実装のオンライン見積もり |
 | --- | ---: | ---: | ---: |
@@ -382,6 +386,6 @@ python -m tas_proto.elemental.evaluate --truth 'D:\data\truth.csv' `
 | `standard` 相当 | $21.65 | $27.7 | $58.84 |
 | `full` 相当 | $31.66 | $58.1 | $75.70 |
 
-Astraの第5節は候補を毎分2.6件と見込み、地図作成、物の照合、再試行の余裕10%を含みます。Opusの第7.3節は切り替わりが平均30秒に1回で、候補数をその1.3倍とする前提です。80分で両者の観測回数やArgonに送る窓の割合が異なります。実装の列は既定値と `--plan` の計算式を使い、候補を毎分2.6件、見直し1件を100画像、出力を各要求の上限と置きました。候補窓の重なりによる節約、税、保管・転送費は含みません。既定の予算で試す場合は短い区間を指定してください。
+Astraの第5節は候補を毎分2.6件と見込み、地図作成、物の照合、再試行の余裕10%を含みます。Opusの第7.3節は切り替わりが平均30秒に1回で、候補数をその1.3倍とする前提です。80分で両者の観測回数やArgonに送る窓の割合が異なります。実装の列は既定値と `--plan` の計算式を使い、候補を毎分2.6件、見直し1件を100画像、出力を各要求の上限と置きました。候補窓の重なりによる節約、税、保管・転送費は含みません。
 
-本コマンドはオンライン推論を使います。Batchを利用する場合も、翌朝までに結果を受け取れる保証はありません。80〜120分の実映像や現場の作業での精度は未測定です。 [Vertex AIのBatchの所要時間](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference)
+本コマンドはオンライン推論向けです。Batchを利用する場合も、翌朝までに結果を受け取れる保証はありません。実映像を複数区間に分けたときの統合精度や、80〜120分の全編、現場の作業での精度は未確認です。 [Vertex AIのBatchの所要時間](https://docs.cloud.google.com/gemini/platform/models/consumption-options/batch-inference)

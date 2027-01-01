@@ -1,6 +1,7 @@
 # Vertex AI Standard PayGo, USD per million tokens. Verified 2027-01-01.
 # https://cloud.google.com/model-garden/pricing#gemini-models
 # Output includes thinking. Cache discounts are excluded from the budget.
+# Unit prices are used for estimates. They establish no token ceiling or invoice amount.
 [global."gemini-3.8-flash"]
 input = 1.50
 output = 7.50

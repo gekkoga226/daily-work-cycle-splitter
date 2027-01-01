@@ -71,14 +71,15 @@ def integrate(observations: list[Observation], duration: float, threshold: float
     records = []
     for observation in observations:
         window = observation.window
-        events[window.core_start]
-        events[window.core_end]
+        events[min(duration, max(0.0, window.core_start))]
+        events[min(duration, max(0.0, window.core_end))]
         for span in observation.hands[hand] if hand else observation.main:
             if observation.zoom:
                 start = max(span.start, window.core_start)
                 end = min(span.end, window.core_end)
             else:
                 start, end = span.start, span.end
+            start, end = max(0.0, start), min(duration, end)
             if start >= end:
                 continue
             identifier = len(records)
@@ -189,15 +190,18 @@ def plan_checks(candidates: list[Candidate], duration: float, settings: Settings
     return sorted(checks + audits, key=lambda check: check.start)
 
 
-def zoom_window(check: Check, duration: float, coarse: list[Observation], settings: Settings) -> Window:
+def zoom_window(check: Check, duration: float, coarse: list[Observation], settings: Settings) -> Window | None:
+    core_start = check.start + (.5 if check.start else 0)
+    core_end = check.end - (.5 if check.end < duration else 0)
+    if core_start >= core_end:
+        return None
     mid = (check.start + check.end) / 2
     available = [observation for observation in coarse if observation.crop
                  and observation.window.start <= mid < observation.window.end]
     available.sort(key=lambda observation: (not observation.window.core_start <= mid < observation.window.core_end,
                                             observation.window.pass_index))
     crop = available[0].crop if available else settings.hand_crop
-    return Window(check.start, check.end, check.start + (.5 if check.start else 0),
-                  check.end - (.5 if check.end < duration else 0), 10, crop=crop)
+    return Window(check.start, check.end, core_start, core_end, 10, crop=crop)
 
 
 def argon_checks(checks: list[Check], flashes: list[Observation], settings: Settings) -> set[int]:

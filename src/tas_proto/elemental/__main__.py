@@ -14,7 +14,7 @@ from .config import Settings, load_settings, read_labels
 from .gemini import BudgetedGemini, BudgetStop, read_prices
 from .media import digest, duration_of, scan_windows, write_json, write_text
 from .observe import observe
-from .segment import (argon_windows, coarse_windows, propose_split, reconcile, resolve_segment,
+from .segment import (argon_windows, check_merged_timeline, coarse_windows, propose_split, reconcile, resolve_segment,
                       segment_anomalies, segment_plan)
 from .timeline import argon_checks, extract_candidates, integrate, plan_checks, resolve, zoom_window
 
@@ -71,14 +71,15 @@ def write_csv(path, rows, fields):
 def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings: Settings,
         duration: float, gemini=None) -> None:
     output.mkdir(parents=True, exist_ok=True)
-    cache.mkdir(parents=True, exist_ok=True)
-    source = digest(video)
     segment = settings.mode == "segment"
     mode_info = {"mode": "segment"} if segment else {"tier": settings.tier}
-    manifest = {"status": "running", **mode_info, "input_sha256": source, "duration_s": duration}
-    write_json(output / "run.json", manifest)
+    manifest = {"status": "running", **mode_info, "duration_s": duration}
     coarse, flashes, argon = [], [], []
     try:
+        cache.mkdir(parents=True, exist_ok=True)
+        source = digest(video)
+        manifest["input_sha256"] = source
+        write_json(output / "run.json", manifest)
         if gemini is None:
             gemini = BudgetedGemini(cache / "requests.sqlite3", settings)
 
@@ -108,10 +109,9 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
             write_json(output / "chunks.json", [{"model": model, **asdict(window)} for model, window in windows])
             read_stage("argon_segments", windows, argon)
             anomalies = segment_anomalies(splits, argon, settings)
-            write_json(output / "segment_anomalies.json", anomalies)
-            combined = reconcile(argon)
+            combined, disputes = reconcile(argon, settings.min_confidence)
             resolver = resolve_segment
-            manifest.update(flash_split_windows=len(splits), argon_segments=len(argon), anomalies=len(anomalies),
+            manifest.update(flash_split_windows=len(splits), argon_segments=len(argon),
                             incomplete_responses=sum(item.finish_reason not in {"STOP", "NO_ELIGIBLE_FRAME"}
                                                      for item in splits + argon))
         else:
@@ -120,10 +120,14 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
             read_stage("coarse", windows, coarse)
             rough = integrate(coarse, duration, settings.min_confidence)
             candidates = extract_candidates(coarse, rough, settings)
-            checks = plan_checks(candidates, duration, settings)
+            checks, zooms = [], []
+            for check in plan_checks(candidates, duration, settings):
+                window = zoom_window(check, duration, coarse, settings)
+                if window is not None:
+                    checks.append(check)
+                    zooms.append(window)
             write_json(output / "candidates.json", [asdict(item) for item in candidates])
             write_json(output / "checks.json", [asdict(item) for item in checks])
-            zooms = [zoom_window(check, duration, coarse, settings) for check in checks]
             read_stage("flash_checks", [(settings.flash_model, window) for window in zooms], flashes)
             selected = argon_checks(checks, flashes, settings) if settings.tier != "cheap" else set()
             write_json(output / "argon_selection.json", sorted(selected))
@@ -143,6 +147,11 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
 
         main = integrate(combined, duration, settings.min_confidence, argon_model=settings.argon_model,
                          resolver=resolver)
+        if segment:
+            main, merge_anomalies = check_merged_timeline(main, argon, disputes, settings.min_confidence)
+            anomalies.extend(merge_anomalies)
+            write_json(output / "segment_anomalies.json", anomalies)
+            manifest["anomalies"] = len(anomalies)
         micro = sorted([row for hand in ("left", "right")
                         for row in integrate(combined, duration, settings.min_confidence, hand,
                                              argon_model=settings.argon_model, resolver=resolver)],
@@ -152,8 +161,8 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
         write_csv(output / "timeline.csv", main, time_fields)
         write_csv(output / "micro_events.csv", micro, time_fields + ["hand", "object", "position"])
         manifest.update(status="completed")
-    except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
-        manifest.update(status="stopped", reason=str(error))
+    except (Exception, KeyboardInterrupt) as error:
+        manifest.update(status="stopped", reason=str(error) or type(error).__name__)
         raise
     finally:
         write_json(output / "run.json", manifest)

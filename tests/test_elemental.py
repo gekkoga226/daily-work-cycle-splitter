@@ -3,16 +3,17 @@ import shutil
 import sqlite3
 import subprocess
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from tas_proto.elemental.__main__ import run, scans
 from tas_proto.elemental.config import Settings
 from tas_proto.elemental.evaluate import match_boundaries, score
-from tas_proto.elemental.gemini import BudgetedGemini, BudgetStop
-from tas_proto.elemental.media import Window
+from tas_proto.elemental.gemini import BudgetedGemini, BudgetStop, VertexClient, estimate_input_tokens
+from tas_proto.elemental.media import Window, digest, key_for, render
 from tas_proto.elemental.observe import Observation, Span
-from tas_proto.elemental.timeline import extract_candidates, integrate, plan_checks
+from tas_proto.elemental.timeline import Candidate, Check, argon_checks, extract_candidates, integrate, plan_checks
 
 
 LABELS = {"unknown": "Not visible", "waiting": "A pause", "walking": "Walking", "rework": "Correcting work"}
@@ -68,6 +69,10 @@ class MockVertex:
     def prepare(self):
         pass
 
+    def verified_token_bounds(self, model, body, video, frames):
+        # Synthetic ceilings chosen to retain the original budget scenarios.
+        return estimate_input_tokens(frames, body), body["generation"]["maxOutputTokens"]
+
     def generate(self, model, body, video):
         self.calls += 1
         if self.fail:
@@ -109,7 +114,7 @@ def test_uncertain_spend_stays_reserved_and_is_not_sent_twice(tmp_path):
     gemini = BudgetedGemini(ledger, settings, vertex)
     with pytest.raises(BudgetStop, match="unresolved billing"):
         gemini.call(settings.flash_model, body, video, 5)
-    with pytest.raises(BudgetStop, match="shared budget"):
+    with pytest.raises(BudgetStop, match="unresolved billing"):
         gemini.call(settings.flash_model, {**body, "prompt": "another request"}, video, 5)
     assert vertex.calls == 1
 
@@ -144,3 +149,164 @@ def test_pipeline_writes_outputs_and_reuses_coarse_call(tmp_path):
         assert timeline["micro_events"] == []
         assert (output / "timeline.csv").read_text().splitlines()[1] == "0.0,4,waiting,False"
     assert vertex.calls == 1
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg") or not shutil.which("ffprobe"), reason="FFmpeg unavailable")
+@pytest.mark.parametrize(("start", "bound_size"), [(0, False), (.35, False), (0, True)])
+def test_render_excludes_source_frames_at_or_after_end(tmp_path, start, bound_size):
+    source = tmp_path / "contrast.mp4"
+    subprocess.run([
+        "ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=black:s=160x90:r=20:d=1.1",
+        "-f", "lavfi", "-i", "color=white:s=160x90:r=20:d=1.9",
+        "-filter_complex", "concat=n=2:v=1:a=0", "-c:v", "libx264", str(source),
+    ], check=True)
+    window = Window(start, 1.1, start, 1.1, 2)
+    path, count = render(source, "synthetic", window, tmp_path / "cache", bound_size=bound_size)
+    pixels = subprocess.run([
+        "ffmpeg", "-v", "error", "-i", str(path), "-vf", "crop=2:2:320:180",
+        "-pix_fmt", "gray", "-f", "rawvideo", "-",
+    ], check=True, capture_output=True).stdout
+    assert count == window.frame_limit
+    assert len(pixels) == count * 4 and max(pixels) < 16
+
+
+@pytest.mark.parametrize("usage", [
+    {"promptTokenCount": 1500},
+    {"promptTokenCount": 1500, "candidatesTokenCount": None, "totalTokenCount": 1650},
+    {"promptTokenCount": 1500, "candidatesTokenCount": 50, "thoughtsTokenCount": True},
+    {"promptTokenCount": 1500, "candidatesTokenCount": 50, "thoughtsTokenCount": 100, "totalTokenCount": 1549},
+    {"promptTokenCount": 1500, "candidatesTokenCount": 50},
+])
+def test_unconfirmed_usage_keeps_reservation_and_blocks_all_new_calls(tmp_path, usage):
+    class IncompleteUsage(MockVertex):
+        def generate(self, *args):
+            return {**super().generate(*args), "usageMetadata": usage}
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    ledger = tmp_path / "requests.sqlite3"
+    settings = Settings(budget_usd=.018)
+    vertex = IncompleteUsage()
+    gemini = BudgetedGemini(ledger, settings, vertex)
+    body = {"generation": {"maxOutputTokens": 200}, "prompt": "0"}
+    with pytest.raises(BudgetStop, match="usage"):
+        gemini.call(settings.flash_model, body, video, 1)
+    with sqlite3.connect(ledger) as connection:
+        assert connection.execute("SELECT reserved_nanos, actual_nanos FROM calls").fetchone() == (15_550_500, None)
+    for prompt in ("0", "1"):
+        with pytest.raises(BudgetStop, match="unresolved billing"):
+            BudgetedGemini(ledger, settings, vertex).call(settings.flash_model, {**body, "prompt": prompt}, video, 1)
+    assert vertex.calls == 1
+
+
+def test_missing_provider_bound_stops_before_authentication(tmp_path, monkeypatch):
+    def unexpected(*args):
+        pytest.fail("Live client reached")
+
+    monkeypatch.setattr(VertexClient, "prepare", unexpected)
+    monkeypatch.setattr(VertexClient, "generate", unexpected)
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    settings = Settings(project="synthetic")
+    gemini = BudgetedGemini(tmp_path / "requests.sqlite3", settings)
+    with pytest.raises(BudgetStop, match="verified"):
+        gemini.call(settings.flash_model, {"generation": {"maxOutputTokens": 200}}, video, 1)
+
+
+def test_older_ledger_reopens_incomplete_settlement(tmp_path):
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    ledger = tmp_path / "requests.sqlite3"
+    settings = Settings()
+    vertex = MockVertex()
+    gemini = BudgetedGemini(ledger, settings, vertex)
+    body = {"generation": {"maxOutputTokens": 200}, "prompt": "previous"}
+    request = key_for([gemini.scope, settings.flash_model, body, digest(video)])
+    with sqlite3.connect(ledger) as db:
+        db.execute("PRAGMA user_version = 0")
+        db.execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?)", (
+            request, settings.flash_model, 15_600_000, 2_250_000, 1500, 0,
+            json.dumps({"usageMetadata": {"promptTokenCount": 1500}}),
+        ))
+    with pytest.raises(BudgetStop, match="unresolved billing"):
+        BudgetedGemini(ledger, settings, vertex).call(settings.flash_model, {**body, "prompt": "new"}, video, 1)
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT reserved_nanos, actual_nanos FROM calls").fetchone() == (15_600_000, None)
+    assert vertex.calls == 0
+
+
+def test_total_usage_can_account_for_omitted_thinking_count(tmp_path):
+    class TotalUsage(MockVertex):
+        def generate(self, *args):
+            return {**super().generate(*args), "usageMetadata": {
+                "promptTokenCount": 1500, "candidatesTokenCount": 50, "totalTokenCount": 1650,
+            }}
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    ledger = tmp_path / "requests.sqlite3"
+    settings = Settings()
+    gemini = BudgetedGemini(ledger, settings, TotalUsage())
+    gemini.call(settings.flash_model, {"generation": {"maxOutputTokens": 200}}, video, 1)
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT prompt_tokens, output_tokens, actual_nanos FROM calls").fetchone() == (
+            1500, 150, 3_375_000)
+
+
+def test_short_final_audit_cannot_extend_timeline(tmp_path, monkeypatch):
+    calls = []
+
+    def observe(video, source, window, model, *args):
+        calls.append(window)
+        return Observation(window, model, window.crop is not None, [Span(window.start, window.end, "waiting")],
+                           {"left": [], "right": []})
+
+    monkeypatch.setattr("tas_proto.elemental.__main__.observe", observe)
+    video = tmp_path / "input.mp4"
+    video.touch()
+    output = tmp_path / "output"
+    run(video, LABELS, output, tmp_path / "cache", Settings(tier="cheap", audit_fraction=1), 10.1, gemini=object())
+    timeline = json.loads((output / "timeline.json").read_text())["main"]
+    assert timeline == [{"start_s": 0, "end_s": 10.1, "label": "waiting", "needs_review": False}]
+    assert all(window.core_start < window.core_end <= 10.1 for window in calls)
+
+
+@pytest.mark.parametrize("unexpected_error", [False, True])
+def test_invalid_usage_stops_run_and_saves_reason(tmp_path, monkeypatch, unexpected_error):
+    class InvalidUsage(MockVertex):
+        def generate(self, *args):
+            if unexpected_error:
+                raise TypeError("Malformed synthetic response")
+            return {**super().generate(*args), "usageMetadata": {
+                "promptTokenCount": 1500, "candidatesTokenCount": None,
+            }}
+
+    video = tmp_path / "input.mp4"
+    video.touch()
+    output = tmp_path / "output"
+    cache = tmp_path / "cache"
+    cache.mkdir()
+    settings = Settings()
+    monkeypatch.setattr("tas_proto.elemental.observe.render", lambda *args, **kwargs: (video, 6))
+    error = TypeError if unexpected_error else BudgetStop
+    reason = ("Malformed synthetic response" if unexpected_error else
+              "Provider usage is incomplete or invalid. The request reservation is retained.")
+    with pytest.raises(error, match=reason):
+        run(video, LABELS, output, cache, settings, 3,
+            gemini=BudgetedGemini(cache / "requests.sqlite3", settings, InvalidUsage()))
+    manifest = json.loads((output / "run.json").read_text())
+    assert manifest["status"] == "stopped"
+    assert manifest["reason"] == reason
+
+
+@pytest.mark.parametrize(("count", "expected"), [(10, {1, 2}), (11, {0, 1, 2})])
+def test_argon_fraction_uses_all_candidate_windows_and_rounds_up(count, expected):
+    difficult = Candidate(5, "waiting", "walking", ("low_confidence",))
+    clear = replace(difficult, reasons=())
+    checks = [Check(0, 10, (difficult if i < 3 else clear,)) for i in range(count)]
+    audits = [Check(0, 10, (), True)] * 10
+    flash = observation([Span(0, 5, "waiting"), Span(5, 10, "walking")], zoom=True)
+    settings = Settings()
+    assert argon_checks(checks + audits, [flash] * (count + len(audits)), settings) == expected
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "候補を含む窓の総数に既定の20%を掛け、端数を切り上げ" in readme

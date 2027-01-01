@@ -11,6 +11,7 @@ import tomllib
 from contextlib import closing
 from decimal import Decimal, ROUND_CEILING
 from pathlib import Path
+from threading import Lock
 from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
@@ -109,9 +110,29 @@ def read_prices(settings: Settings) -> dict:
 
 
 def estimate_input_tokens(frame_count: int, body: dict) -> int:
-    # Video HIGH is approximately 280 tokens per frame. Reserve at least four
-    # times that count even for LOW, plus text, schema, and protocol headroom.
+    # Planning estimate only. Neither the frame allowance nor the text
+    # allowance establishes a provider-guaranteed token ceiling.
     return frame_count * 1120 + len(json.dumps(body, ensure_ascii=False).encode("utf-8")) + 8192
+
+
+def confirmed_usage(response: dict) -> tuple[int, int] | None:
+    usage = response.get("usageMetadata") if isinstance(response, dict) else None
+    if not isinstance(usage, dict):
+        return None
+    prompt, candidates, thoughts, total = (usage.get(field) for field in (
+        "promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount"))
+    for field in ("promptTokenCount", "candidatesTokenCount", "thoughtsTokenCount", "totalTokenCount"):
+        if field in usage and (type(usage[field]) is not int or usage[field] < 0):
+            return None
+    if not prompt:
+        return None
+    if total is not None:
+        output = total - prompt
+        if output >= (candidates or 0) + (thoughts or 0):
+            return prompt, output
+    elif candidates is not None and thoughts is not None:
+        return prompt, candidates + thoughts
+    return None
 
 
 class BudgetedGemini:
@@ -121,18 +142,33 @@ class BudgetedGemini:
         self.limit = min(Decimal(str(settings.budget_usd)),
                          Decimal(str(settings.budget_jpy)) / Decimal(str(settings.jpy_per_usd))) * NANOS
         self.client = client or VertexClient(settings)
+        self._send_lock = Lock()
         self.scope = [settings.project, settings.location, settings.auth, "v1beta1"]
         with closing(sqlite3.connect(path, timeout=30)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
             db.execute("""CREATE TABLE IF NOT EXISTS calls (
                 request_id TEXT PRIMARY KEY, model TEXT NOT NULL, reserved_nanos INTEGER NOT NULL,
                 actual_nanos INTEGER, prompt_tokens INTEGER, output_tokens INTEGER, response TEXT)""")
+            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
+                # Older code could settle a reservation with incomplete usage.
+                for request_id, response in db.execute(
+                        "SELECT request_id, response FROM calls WHERE actual_nanos IS NOT NULL").fetchall():
+                    try:
+                        usage = confirmed_usage(json.loads(response)) if response is not None else None
+                    except ValueError:
+                        usage = None
+                    if usage is None:
+                        db.execute("""UPDATE calls SET actual_nanos = NULL, prompt_tokens = NULL, output_tokens = NULL
+                                      WHERE request_id = ?""", (request_id,))
+                db.execute("PRAGMA user_version = 1")
 
     def call(self, model: str, body: dict, video: Path, frame_count: int) -> dict:
+        with self._send_lock:
+            return self._call(model, body, video, frame_count)
+
+    def _call(self, model: str, body: dict, video: Path, frame_count: int) -> dict:
         request_id = key_for([self.scope, model, body, digest(video)])
         rate = self.rates[model]
-        input_limit = estimate_input_tokens(frame_count, body)
-        output_limit = body["generation"]["maxOutputTokens"]
-        reserve = token_charge(input_limit, output_limit, rate)
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
             with db:
                 db.execute("BEGIN IMMEDIATE")
@@ -145,6 +181,17 @@ class BudgetedGemini:
                 overshoot = db.execute("SELECT 1 FROM calls WHERE actual_nanos > reserved_nanos LIMIT 1").fetchone()
                 if overshoot:
                     raise BudgetStop("A prior response exceeded its reservation. Review the usage ledger.")
+                if db.execute("SELECT 1 FROM calls WHERE actual_nanos IS NULL LIMIT 1").fetchone():
+                    raise BudgetStop("A request has unresolved billing. Its reservation is retained; call skipped.")
+                # A transport can certify limits for this exact request. The
+                # live Vertex client has no verified bound for these payloads.
+                certify = getattr(self.client, "verified_token_bounds", None)
+                bounds = certify(model, body, video, frame_count) if certify is not None else None
+                if (not isinstance(bounds, tuple) or len(bounds) != 2
+                        or any(type(value) is not int or value <= 0 for value in bounds)):
+                    raise BudgetStop("No verified input and output token bounds for this request; call skipped.")
+                input_limit, output_limit = bounds
+                reserve = token_charge(input_limit, output_limit, rate)
                 total = db.execute("SELECT COALESCE(SUM(COALESCE(actual_nanos, reserved_nanos)), 0) FROM calls").fetchone()[0]
                 if total + reserve >= self.limit:
                     raise BudgetStop(f"USD {(total + reserve) / NANOS:.6f} would reach the shared budget; call skipped")
@@ -155,18 +202,14 @@ class BudgetedGemini:
                      model, request_id[:12], reserve / NANOS, input_limit, output_limit)
 
             response = self.client.generate(model, body, video)
-            usage = response.get("usageMetadata", {})
-            prompt = usage.get("promptTokenCount")
-            output = usage.get("candidatesTokenCount", 0) + usage.get("thoughtsTokenCount", 0)
-            if isinstance(prompt, int):
-                output = max(output, usage.get("totalTokenCount", 0) - prompt)
-            # A successful response without usage is preserved, with its reservation held.
-            actual = token_charge(prompt, output, rate) if isinstance(prompt, int) and prompt > 0 else None
+            usage = confirmed_usage(response)
+            prompt, output = usage if usage is not None else (None, None)
+            actual = token_charge(*usage, rate) if usage is not None else None
             with db:
                 db.execute("""UPDATE calls SET actual_nanos = ?, prompt_tokens = ?, output_tokens = ?, response = ?
                             WHERE request_id = ?""", (actual, prompt, output, json.dumps(response), request_id))
             if actual is None:
-                raise BudgetStop("Provider usage is missing. The request reservation is retained.")
+                raise BudgetStop("Provider usage is incomplete or invalid. The request reservation is retained.")
             LOG.info("%s %s used %d input and %d output tokens, estimated $%.6f",
                      model, request_id[:12], prompt, output, actual / NANOS)
             if actual > reserve:
