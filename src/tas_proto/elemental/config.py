@@ -41,8 +41,31 @@ class Settings:
     jpy_per_usd: float = 165
     budget_usd: float = 6.5
     pricing_file: str = ""
+    mode: str = "tiered"
+    segment_flash_fps: float = 0.125
+    segment_argon_fps: float = 1.0
+    segment_overlap_s: float = 30.0
+    segment_max_s: int = 1800
+    segment_flash_output_tokens: int = 2048
+    segment_argon_output_tokens: int = 16384
+    segment_argon_thinking: str = "MEDIUM"
 
     def validate(self) -> None:
+        if self.mode not in {"tiered", "segment"}:
+            raise ValueError("Use mode tiered or segment")
+        if self.mode == "segment":
+            if self.location != "global":
+                raise ValueError("Segment mode uses Argon and requires Vertex AI global")
+            if not all(0.01 <= fps <= 24 for fps in (self.segment_flash_fps, self.segment_argon_fps)):
+                raise ValueError("Segment frame rates must be between 0.01 and 24")
+            if not (1 <= self.segment_max_s <= 1800 and self.segment_max_s % 1 == 0
+                    and 0 <= self.segment_overlap_s < self.segment_max_s / 2):
+                raise ValueError("Use a segment_max_s of 1–1800 and segment_overlap_s below half the maximum")
+            if not all(1 <= limit <= 32768 for limit in (
+                    self.segment_flash_output_tokens, self.segment_argon_output_tokens)):
+                raise ValueError("Segment output token limits must be between 1 and 32768")
+            if self.segment_argon_thinking not in {"LOW", "MEDIUM", "HIGH"}:
+                raise ValueError("Use LOW, MEDIUM or HIGH for segment_argon_thinking")
         if self.tier not in {"cheap", "standard", "full"} or self.fps not in {2, 4}:
             raise ValueError("Use tier cheap, standard or full and fps 2 or 4")
         if self.second_offset_s not in {0.125, 0.25}:
@@ -96,7 +119,7 @@ def validate_crop(crop):
         raise ValueError("Crop must fit within the frame and span at least 5% of each side")
 
 
-def load_settings(path: Path | None, tier: str | None) -> Settings:
+def load_settings(path: Path | None, tier: str | None, mode: str | None = None) -> Settings:
     values = tomllib.loads(path.read_text(encoding="utf-8")) if path else {}
     defaults = Settings()
     for field in fields(defaults):
@@ -115,6 +138,8 @@ def load_settings(path: Path | None, tier: str | None) -> Settings:
             values[field.name] = type(default)(raw)
     if tier:
         values["tier"] = tier
+    if mode:
+        values["mode"] = mode
     settings = replace(defaults, **values)
     settings.validate()
     return settings

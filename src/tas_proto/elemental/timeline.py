@@ -65,7 +65,7 @@ def resolve(active, threshold: float, argon_model: str) -> tuple[str, str, str]:
 
 
 def integrate(observations: list[Observation], duration: float, threshold: float,
-              hand: str | None = None, *, argon_model: str = Settings.argon_model) -> list[dict]:
+              hand: str | None = None, *, argon_model: str = Settings.argon_model, resolver=resolve) -> list[dict]:
     events = defaultdict(list)
     events[0.0], events[duration] = [], []
     records = []
@@ -100,7 +100,7 @@ def integrate(observations: list[Observation], duration: float, threshold: float
         midpoint = (start + end) / 2
         evidence = [(span, observation, observation.window.core_start <= midpoint < observation.window.core_end)
                     for identifier in sorted(active) for span, observation in [records[identifier]]]
-        label, obj, position = resolve(evidence, threshold, argon_model)
+        label, obj, position = resolver(evidence, threshold, argon_model)
         row = {"start_s": start, "end_s": end, "label": label, "needs_review": label == "unknown"}
         if hand:
             row.update(hand=hand, object=obj, position=position)

@@ -33,6 +33,7 @@ class Observation:
 def request_for(window: Window, frame_count: int, labels: dict[str, str],
                 settings: Settings, model: str) -> dict:
     zoom = window.crop is not None
+    segment = settings.mode == "segment"
     prompt = (
         f"Segment this silent video into elemental work. "
         f"Use the overlaid frame numbers, 0 through {frame_count - 1}, sampled at {window.fps} fps. "
@@ -50,7 +51,7 @@ def request_for(window: Window, frame_count: int, labels: dict[str, str],
     if zoom:
         prompt += ("\nBoth panels show the same frame and instant. The left panel is the full scene and "
                    "the right panel is a fixed hand-area enlargement. Use the full scene if the hands leave the crop.")
-    else:
+    elif not segment:
         prompt += ("\nIf identifiable, give a box surrounding the typical active hand area as optional "
                    "handBox = [x, y, width, height], normalized to the complete displayed frame.")
 
@@ -59,7 +60,7 @@ def request_for(window: Window, frame_count: int, labels: dict[str, str],
     hand = {**span, "object": {"type": "STRING"}, "position": {"type": "STRING"}}
     properties = {name: {"type": "ARRAY", "items": {"type": "OBJECT", "properties": fields,
                    "required": list(span)}} for name, fields in (("main", span), ("left", hand), ("right", hand))}
-    if not zoom:
+    if not zoom and not segment:
         properties["handBox"] = {"type": "ARRAY", "items": {"type": "NUMBER"}, "minItems": 4, "maxItems": 4}
     thinking = settings.flash_zoom_thinking if zoom else settings.flash_coarse_thinking
     generation = {
@@ -70,6 +71,9 @@ def request_for(window: Window, frame_count: int, labels: dict[str, str],
         "mediaResolution": f"MEDIA_RESOLUTION_{settings.zoom_resolution if zoom else settings.coarse_resolution}",
         "thinkingConfig": {"thinkingLevel": thinking if model == settings.flash_model else "MEDIUM"},
     }
+    if segment:
+        generation["maxOutputTokens"] = settings.segment_argon_output_tokens
+        generation["thinkingConfig"]["thinkingLevel"] = settings.segment_argon_thinking
     # STATIC is the Vertex default. The clip has been sampled and contains no audio.
     return {"prompt": prompt, "video": {"videoMetadata": {"fps": window.fps}}, "generation": generation}
 
@@ -97,25 +101,28 @@ def spans_from(rows, window: Window, frames: int, labels: dict[str, str]) -> lis
     return sorted(spans, key=lambda span: (span.start, span.end))
 
 
-def observe(video: Path, source: str, window: Window, model: str, labels: dict[str, str],
-            settings: Settings, cache: Path, gemini) -> Observation:
-    clip, count = render(video, source, window, cache)
-    body = request_for(window, count, labels, settings, model)
-    reply = gemini.call(model, body, clip, count)
+def decode_reply(reply: dict) -> tuple[str, dict]:
     candidate = next(iter(reply.get("candidates", [])), {})
     reason = candidate.get("finishReason", "NO_CANDIDATE")
-    result = {}
     if reason == "STOP":
         parts = candidate.get("content", {}).get("parts", [])
         try:
             decoded = json.loads("".join(part.get("text", "") for part in parts if not part.get("thought")))
-            if isinstance(decoded, dict) and all(isinstance(decoded.get(name), list) for name in ("main", "left", "right")):
-                result = decoded
-            else:
-                reason = "INVALID_JSON"
+            if isinstance(decoded, dict):
+                return reason, decoded
         except (ValueError, TypeError):
-            reason = "INVALID_JSON"
+            pass
+        reason = "INVALID_JSON"
+    return reason, {}
 
+
+def observe(video: Path, source: str, window: Window, model: str, labels: dict[str, str],
+            settings: Settings, cache: Path, gemini) -> Observation:
+    clip, count = render(video, source, window, cache, bound_size=settings.mode == "segment")
+    body = request_for(window, count, labels, settings, model)
+    reason, result = decode_reply(gemini.call(model, body, clip, count))
+    if reason == "STOP" and not all(isinstance(result.get(name), list) for name in ("main", "left", "right")):
+        reason, result = "INVALID_JSON", {}
     crop = None
     if "handBox" in result:
         try:

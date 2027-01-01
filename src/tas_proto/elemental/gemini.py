@@ -15,7 +15,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from .config import Settings
-from .media import digest, key_for
+from .media import MAX_INLINE_BYTES, digest, key_for
 
 
 LOG = logging.getLogger(__name__)
@@ -59,7 +59,7 @@ class VertexClient:
             self._refresh_at = time.monotonic() + 45 * 60
 
     def generate(self, model: str, body: dict, video: Path) -> dict:
-        if video.stat().st_size > 15 * 1024 * 1024:
+        if video.stat().st_size > MAX_INLINE_BYTES:
             raise ValueError("Observation exceeds the 15 MiB inline limit used by this client")
         video_part = {
             "inlineData": {"mimeType": "video/mp4", "data": base64.b64encode(video.read_bytes()).decode()},
@@ -96,7 +96,8 @@ def read_prices(settings: Settings) -> dict:
     prices = tomllib.loads(file.read_text(encoding="utf-8"), parse_float=Decimal)
     rates = prices["global" if settings.location == "global" else "regional"]
     models = {settings.flash_model}
-    if settings.tier == "full" or (settings.tier == "standard" and settings.argon_fraction):
+    if settings.mode == "segment" or settings.tier == "full" or (
+            settings.tier == "standard" and settings.argon_fraction):
         models.add(settings.argon_model)
     for model in models:
         for field in ("input", "output"):

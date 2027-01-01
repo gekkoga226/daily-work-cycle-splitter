@@ -1,0 +1,122 @@
+import json
+import shutil
+import subprocess
+from dataclasses import replace
+
+import pytest
+
+from tas_proto.elemental.__main__ import plan, run
+from tas_proto.elemental.config import Settings, load_settings
+from tas_proto.elemental.gemini import BudgetedGemini, BudgetStop
+from tas_proto.elemental.observe import Observation, Span
+from tas_proto.elemental.segment import Split, argon_windows, coarse_windows, segment_anomalies
+
+
+LABELS = {"unknown": "Hidden", "waiting": "Pausing", "walking": "Walking", "rework": "Correcting"}
+
+
+class SegmentVertex:
+    def __init__(self):
+        self.requests = []
+
+    def prepare(self):
+        pass
+
+    def generate(self, model, body, video):
+        fps = body["video"]["videoMetadata"]["fps"]
+        self.requests.append((model, fps))
+
+        def span(start, end, label, confidence):
+            return {"startFrame": start, "endFrame": end, "label": label, "confidence": confidence}
+
+        if model == Settings.flash_model:
+            result = {"splitFrame": 5, "main": [span(0, 10, "walking", 1)]}
+        elif len(self.requests) == 2:
+            result = {"main": [span(0, 34, "waiting", .9), span(34, 37, "rework", .9), span(37, 50, "waiting", .9)],
+                      "left": [span(36, 42, "rework", .9)], "right": []}
+        else:
+            result = {"main": [span(0, 10, "waiting", .95), span(10, 13, "rework", .95),
+                               span(13, 25, "waiting", .95), span(27, 53, "walking", .95)],
+                      "left": [span(12, 18, "rework", .95)], "right": []}
+        return {"usageMetadata": {"promptTokenCount": 1500, "candidatesTokenCount": 100, "thoughtsTokenCount": 30},
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(result)}]}}]}
+
+
+@pytest.fixture
+def input_video(tmp_path):
+    if not shutil.which("ffmpeg") or not shutil.which("ffprobe"):
+        pytest.skip("FFmpeg unavailable")
+    path = tmp_path / "input.mp4"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=d=80:s=160x90:r=2",
+                    "-c:v", "libx264", str(path)], check=True)
+    return path
+
+
+def test_segment_pipeline_uses_flash_only_for_cut_and_reconciles_argon(input_video):
+    settings = Settings(mode="segment", tier="cheap")
+    output, cache = input_video.parent / "output", input_video.parent / "cache"
+    cache.mkdir()
+    vertex = SegmentVertex()
+    gemini = BudgetedGemini(cache / "requests.sqlite3", settings, vertex)
+    run(input_video, LABELS, output, cache, settings, 80, gemini)
+
+    assert vertex.requests == [(settings.flash_model, .125), (settings.argon_model, 1), (settings.argon_model, 1)]
+    chunks = json.loads((output / "chunks.json").read_text())
+    assert [(w["start"], w["end"], w["core_start"], w["core_end"]) for w in chunks] == [
+        (0, 55, 0, 40), (25, 80, 40, 80)]
+    timeline = json.loads((output / "timeline.json").read_text())
+    assert [(r["start_s"], r["end_s"], r["label"]) for r in timeline["main"]] == [
+        (0, 35, "waiting"), (35, 38, "rework"), (38, 50, "waiting"), (50, 52, "unknown"),
+        (52, 78, "walking"), (78, 80, "unknown")]
+    assert [(r["start_s"], r["end_s"], r["hand"]) for r in timeline["micro_events"]] == [(37, 43, "left")]
+    assert json.loads((output / "segment_anomalies.json").read_text()) == []
+    assert (output / "timeline.csv").is_file()
+    assert (output / "micro_events.csv").is_file()
+
+
+def test_segment_stops_before_argon_when_reservation_reaches_cap(input_video):
+    settings = Settings(mode="segment", budget_usd=.06)
+    root = input_video.parent
+    cache = root / "cache"
+    cache.mkdir()
+    vertex = SegmentVertex()
+    with pytest.raises(BudgetStop, match="shared budget"):
+        run(input_video, LABELS, root / "output", cache, settings, 80,
+            BudgetedGemini(cache / "requests.sqlite3", settings, vertex))
+    assert vertex.requests == [(settings.flash_model, .125)]
+    assert json.loads((root / "output" / "run.json").read_text())["status"] == "stopped"
+
+
+def test_segment_settings_cap_overlapping_windows_and_plan(tmp_path, monkeypatch):
+    config = tmp_path / "config.toml"
+    config.write_text('mode = "tiered"\nsegment_flash_fps = 0.25\nsegment_max_s = 1500\n', encoding="utf-8")
+    monkeypatch.setenv("TAS_SEGMENT_ARGON_FPS", "2")
+    monkeypatch.setenv("TAS_SEGMENT_OVERLAP_S", "20")
+    settings = load_settings(config, None, "segment")
+    coarse = coarse_windows(settings, 4800)
+    assert all(window.fps == .25 for window in coarse)
+    splits = [Split(window, (window.start + window.end) / 2, "STOP") for window in coarse]
+    argon = argon_windows(splits, 4800, settings)
+    assert argon[0].start == 0 and argon[-1].end == 4800
+    assert all(window.fps == 2 and window.end - window.start <= 1500 for window in argon)
+    assert all(a.end - b.start == 20 and a.core_end == b.core_start for a, b in zip(argon, argon[1:]))
+    assert plan(settings, 4800, LABELS)["max_argon_calls"] == len(argon)
+    with pytest.raises(ValueError, match="requires Vertex AI global"):
+        replace(settings, location="us-central1").validate()
+
+
+def test_segment_anomalies_require_visible_argon_transition_and_record_failures():
+    settings = Settings(mode="segment")
+    coarse = coarse_windows(settings, 80)[0]
+    split = Split(coarse, 40, "STOP")
+    lw, rw = argon_windows([split], 80, settings)
+    left = Observation(lw, settings.argon_model, False, [Span(0, 55, "waiting")], {})
+    right = Observation(rw, settings.argon_model, False, [], {}, finish_reason="MAX_TOKENS")
+    anomalies = segment_anomalies([split], [left, right], settings)
+    assert anomalies == [
+        {"reason": "argon_response_unavailable", "start_s": 40, "end_s": 80,
+         "finish_reason": "MAX_TOKENS", "needs_review": True},
+        {"reason": "no_argon_transition_near_flash_split", "time_s": 40, "radius_s": 15, "needs_review": True},
+    ]
+    assert segment_anomalies([Split(coarse, None, "INVALID_SPLIT")], [left], settings)[0]["reason"] == (
+        "flash_split_unavailable")

@@ -14,7 +14,9 @@ from .config import Settings, load_settings, read_labels
 from .gemini import BudgetedGemini, BudgetStop, read_prices
 from .media import digest, duration_of, scan_windows, write_json, write_text
 from .observe import observe
-from .timeline import argon_checks, extract_candidates, integrate, plan_checks, zoom_window
+from .segment import (argon_windows, coarse_windows, propose_split, reconcile, resolve_segment,
+                      segment_anomalies, segment_plan)
+from .timeline import argon_checks, extract_candidates, integrate, plan_checks, resolve, zoom_window
 
 
 LOG = logging.getLogger(__name__)
@@ -30,7 +32,9 @@ def scans(settings, duration):
             yield model, window
 
 
-def plan(settings, duration):
+def plan(settings, duration, labels=None):
+    if settings.mode == "segment":
+        return segment_plan(settings, duration, labels or {})
     rates = read_prices(settings)
     sample = list(scans(settings, duration))
 
@@ -69,18 +73,20 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
     output.mkdir(parents=True, exist_ok=True)
     cache.mkdir(parents=True, exist_ok=True)
     source = digest(video)
-    manifest = {"status": "running", "tier": settings.tier, "input_sha256": source, "duration_s": duration}
+    segment = settings.mode == "segment"
+    mode_info = {"mode": "segment"} if segment else {"tier": settings.tier}
+    manifest = {"status": "running", **mode_info, "input_sha256": source, "duration_s": duration}
     write_json(output / "run.json", manifest)
     coarse, flashes, argon = [], [], []
     try:
         if gemini is None:
             gemini = BudgetedGemini(cache / "requests.sqlite3", settings)
 
-        def read_stage(stage, jobs, observations):
-            def read(job):
-                model, window = job
-                return observe(video, source, window, model, labels, settings, cache / "clips", gemini)
+        def read_observation(job):
+            model, window = job
+            return observe(video, source, window, model, labels, settings, cache / "clips", gemini)
 
+        def read_stage(stage, jobs, observations, read=read_observation):
             # Keep at most one wave in flight so a stopped request cannot spawn
             # another wave. Commit results in input order for reproducibility.
             with ThreadPoolExecutor(max_workers=settings.workers) as executor:
@@ -92,40 +98,60 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
                             LOG.warning("%s %.3f-%.3f: %s", stage, result.window.start,
                                         result.window.end, result.finish_reason)
 
-        windows = list(scans(settings, duration))
-        write_json(output / "chunks.json", [{"model": model, **asdict(window)} for model, window in windows])
-        read_stage("coarse", windows, coarse)
-        rough = integrate(coarse, duration, settings.min_confidence)
-        candidates = extract_candidates(coarse, rough, settings)
-        checks = plan_checks(candidates, duration, settings)
-        write_json(output / "candidates.json", [asdict(item) for item in candidates])
-        write_json(output / "checks.json", [asdict(item) for item in checks])
-        zooms = [zoom_window(check, duration, coarse, settings) for check in checks]
-        read_stage("flash_checks", [(settings.flash_model, window) for window in zooms], flashes)
-        selected = argon_checks(checks, flashes, settings) if settings.tier != "cheap" else set()
-        write_json(output / "argon_selection.json", sorted(selected))
-        read_stage("argon_checks", [(settings.argon_model, zooms[index]) for index in sorted(selected)], argon)
+        if segment:
+            def read_split(window):
+                return propose_split(video, source, window, settings, cache / "clips", gemini)
 
-        combined = coarse + flashes + argon
-        main = integrate(combined, duration, settings.min_confidence, argon_model=settings.argon_model)
+            splits = []
+            read_stage("flash_splits", coarse_windows(settings, duration), splits, read_split)
+            windows = [(settings.argon_model, window) for window in argon_windows(splits, duration, settings)]
+            write_json(output / "chunks.json", [{"model": model, **asdict(window)} for model, window in windows])
+            read_stage("argon_segments", windows, argon)
+            anomalies = segment_anomalies(splits, argon, settings)
+            write_json(output / "segment_anomalies.json", anomalies)
+            combined = reconcile(argon)
+            resolver = resolve_segment
+            manifest.update(flash_split_windows=len(splits), argon_segments=len(argon), anomalies=len(anomalies),
+                            incomplete_responses=sum(item.finish_reason not in {"STOP", "NO_ELIGIBLE_FRAME"}
+                                                     for item in splits + argon))
+        else:
+            windows = list(scans(settings, duration))
+            write_json(output / "chunks.json", [{"model": model, **asdict(window)} for model, window in windows])
+            read_stage("coarse", windows, coarse)
+            rough = integrate(coarse, duration, settings.min_confidence)
+            candidates = extract_candidates(coarse, rough, settings)
+            checks = plan_checks(candidates, duration, settings)
+            write_json(output / "candidates.json", [asdict(item) for item in candidates])
+            write_json(output / "checks.json", [asdict(item) for item in checks])
+            zooms = [zoom_window(check, duration, coarse, settings) for check in checks]
+            read_stage("flash_checks", [(settings.flash_model, window) for window in zooms], flashes)
+            selected = argon_checks(checks, flashes, settings) if settings.tier != "cheap" else set()
+            write_json(output / "argon_selection.json", sorted(selected))
+            read_stage("argon_checks", [(settings.argon_model, zooms[index]) for index in sorted(selected)], argon)
+            combined = coarse + flashes + argon
+            resolver = resolve
+            audits = [{"start_s": check.start, "end_s": check.end, "finish_reason": flash.finish_reason,
+                       "new_transition_times_s": [b.start for a, b in zip(flash.main, flash.main[1:])
+                                                  if a.label != b.label and "unknown" not in (a.label, b.label)
+                                                  and min(a.confidence, b.confidence) >= settings.min_confidence
+                                                  and abs(a.end - b.start) <= 1 / flash.window.fps]}
+                      for check, flash in zip(checks, flashes) if check.audit]
+            write_json(output / "audit.json", audits)
+            manifest.update(coarse_calls=len(coarse), flash_checks=len(flashes), argon_checks=len(argon),
+                            audit_checks=len(audits),
+                            incomplete_responses=sum(item.finish_reason != "STOP" for item in combined))
+
+        main = integrate(combined, duration, settings.min_confidence, argon_model=settings.argon_model,
+                         resolver=resolver)
         micro = sorted([row for hand in ("left", "right")
                         for row in integrate(combined, duration, settings.min_confidence, hand,
-                                             argon_model=settings.argon_model)],
+                                             argon_model=settings.argon_model, resolver=resolver)],
                        key=lambda row: (row["start_s"], row["hand"]))
-        audits = [{"start_s": check.start, "end_s": check.end, "finish_reason": flash.finish_reason,
-                   "new_transition_times_s": [b.start for a, b in zip(flash.main, flash.main[1:])
-                                              if a.label != b.label and "unknown" not in (a.label, b.label)
-                                              and min(a.confidence, b.confidence) >= settings.min_confidence
-                                              and abs(a.end - b.start) <= 1 / flash.window.fps]}
-                  for check, flash in zip(checks, flashes) if check.audit]
-        write_json(output / "audit.json", audits)
         write_json(output / "timeline.json", {"duration_s": duration, "main": main, "micro_events": micro})
         time_fields = ["start_s", "end_s", "label", "needs_review"]
         write_csv(output / "timeline.csv", main, time_fields)
         write_csv(output / "micro_events.csv", micro, time_fields + ["hand", "object", "position"])
-        manifest.update(status="completed", coarse_calls=len(coarse), flash_checks=len(flashes),
-                        argon_checks=len(argon), audit_checks=len(audits),
-                        incomplete_responses=sum(item.finish_reason != "STOP" for item in combined))
+        manifest.update(status="completed")
     except (RuntimeError, OSError, subprocess.SubprocessError, ValueError) as error:
         manifest.update(status="stopped", reason=str(error))
         raise
@@ -141,12 +167,13 @@ def main() -> int:
     parser.add_argument("--cache-dir", type=Path, default=Path("runs/elemental-cache"))
     parser.add_argument("--config", type=Path)
     parser.add_argument("--tier", choices=("cheap", "standard", "full"))
+    parser.add_argument("--mode", choices=("tiered", "segment"))
     parser.add_argument("--limit-seconds", type=float)
     parser.add_argument("--plan", action="store_true", help="Estimate costs locally without sending video")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        settings = load_settings(args.config, args.tier)
+        settings = load_settings(args.config, args.tier, args.mode)
         labels = read_labels(args.labels)
         duration = duration_of(args.video)
         if args.limit_seconds is not None:
@@ -158,7 +185,7 @@ def main() -> int:
             raise ValueError("Input must have a positive, finite video duration")
         if args.plan:
             args.output.mkdir(parents=True, exist_ok=True)
-            write_json(args.output / "plan.json", plan(settings, duration))
+            write_json(args.output / "plan.json", plan(settings, duration, labels))
         else:
             run(args.video, labels, args.output, args.cache_dir, settings, duration)
         return 0

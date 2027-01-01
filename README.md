@@ -336,6 +336,29 @@ Flashは `gemini-3.8-flash`、Argonは `gemini-4-argon` です。既定はVertex
 
 `--config` でTOML設定を渡せます。キーは環境変数名から `TAS_` を外し、小文字にした名前です。環境変数、`--tier` の順にファイルの設定を上書きします。例えば `chunk_s = 60` で1回に見る範囲を短くできます。
 
+#### 区間分析モード
+
+`--mode segment` ではFlashが粗くサンプリングした映像から分割時刻を提案し、Argonが各区間の作業名と開始・終了を記録します。主タイムラインと手の記録にはArgonの観測を使い、主タイムラインの空白は `unknown` で埋めます。実行にはVertex AIの `global` が必要です。
+
+```powershell
+python -m tas_proto.elemental 'D:\videos\cycle.mp4' `
+  --labels examples/elemental-labels.json --output runs/elemental-segment `
+  --mode segment --limit-seconds 180 --plan
+```
+
+| 設定 | 既定値 |
+| --- | --- |
+| `TAS_SEGMENT_FLASH_FPS` | 0.125 fps（8秒に1枚） |
+| `TAS_SEGMENT_ARGON_FPS` | 1 fps |
+| `TAS_SEGMENT_OVERLAP_S` | 30秒（隣接する入力の重なり全体） |
+| `TAS_SEGMENT_MAX_S` | 1,800秒（重なりを含む1回の入力上限） |
+
+隣り合う観測で同じ作業の時刻が1フレーム以内に収まれば、信頼度が高い方の境界を採ります。観測窓の端で途切れた境界には隣の観測で見えた時刻を使います。
+
+確認用の出力は、分割候補を記録する `flash_splits.json`、Argonの観測を記録する `argon_segments.json`、要確認箇所を記録する `segment_anomalies.json` です。Flashが示した分割時刻の近くでArgonが切り替わりを検出できなかった場合は、要確認として記録します。
+
+区間分析の `plan.json` の `reservation_usd` は、Flashが各窓に分割点を1つ返す場合まで見込んだ予約額です。重なり、出力上限、推論分を含みます。予算内に収まる範囲を `--limit-seconds` で指定してから、`--plan` を外してください。
+
 ### 結果を読む
 
 `run.json` の `status` が `completed` なら、`timeline.csv` と `timeline.json` が完成しています。主タイムラインは映像の全区間を覆います。観測が食い違って決められない区間には `unknown` と `needs_review` を付けます。左右の手の短い動きは `micro_events.csv` と `timeline.json` に載ります。Argonの回答も他の観測と照合します。`audit.json` には、候補のなかった窓で見つけた切り替わりを記録します。これは見落としの調査に使う記録です。
