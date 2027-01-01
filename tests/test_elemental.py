@@ -172,6 +172,9 @@ def test_render_excludes_source_frames_at_or_after_end(tmp_path, start, bound_si
 
 @pytest.mark.parametrize("usage", [
     {"promptTokenCount": 1500},
+    {"promptTokenCount": 1500, "totalTokenCount": 1500},
+    {"promptTokenCount": 1500, "candidatesTokenCount": 0, "thoughtsTokenCount": 100},
+    {"promptTokenCount": 1500, "thoughtsTokenCount": 100, "totalTokenCount": 1600},
     {"promptTokenCount": 1500, "candidatesTokenCount": None, "totalTokenCount": 1650},
     {"promptTokenCount": 1500, "candidatesTokenCount": 50, "thoughtsTokenCount": True},
     {"promptTokenCount": 1500, "candidatesTokenCount": 50, "thoughtsTokenCount": 100, "totalTokenCount": 1549},
@@ -213,7 +216,52 @@ def test_missing_provider_bound_stops_before_authentication(tmp_path, monkeypatc
         gemini.call(settings.flash_model, {"generation": {"maxOutputTokens": 200}}, video, 1)
 
 
-def test_older_ledger_reopens_incomplete_settlement(tmp_path):
+@pytest.mark.parametrize(("model", "reserved"), [
+    (Settings.flash_model, 1_574_364_000), (Settings.argon_model, 4_198_304_000),
+])
+def test_vertex_request_reserves_model_bound_before_mock_generation(tmp_path, monkeypatch, model, reserved):
+    ledger = tmp_path / "requests.sqlite3"
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    auth = []
+
+    def mock_generate(self, model, body, video):
+        with sqlite3.connect(ledger) as db:
+            assert db.execute("SELECT reserved_nanos, actual_nanos FROM calls").fetchone() == (reserved, None)
+        return {"usageMetadata": {"promptTokenCount": 1500, "totalTokenCount": 1500}}
+
+    monkeypatch.setattr(VertexClient, "prepare", lambda self: auth.append(True))
+    monkeypatch.setattr(VertexClient, "generate", mock_generate)
+    body = {"video": {"videoMetadata": {"fps": 1}}, "prompt": "synthetic",
+            "generation": {"candidateCount": 1, "maxOutputTokens": 200}}
+    settings = Settings(project="synthetic", mode="segment", budget_usd=1)
+    with pytest.raises(BudgetStop, match="shared budget"):
+        BudgetedGemini(ledger, settings).call(model, body, video, 1)
+    assert not auth
+    BudgetedGemini(ledger, replace(settings, budget_usd=6)).call(model, body, video, 1)
+    assert auth == [True]
+
+
+@pytest.mark.parametrize(("model", "location", "generation", "video_part"), [
+    ("gemini-3.8-flash-other", "global", {}, {}),
+    (Settings.flash_model, "unverified-region", {}, {}),
+    (Settings.flash_model, "global", {"candidateCount": 2}, {}),
+    (Settings.argon_model, "global", {"maxOutputTokens": 32769}, {}),
+    (Settings.flash_model, "global", {}, {"mediaProcessing": "AGENTIC"}),
+])
+def test_vertex_does_not_certify_unsupported_requests(tmp_path, model, location, generation, video_part):
+    client = VertexClient(Settings(project="synthetic", location=location))
+    body = {"video": {"videoMetadata": {"fps": 1}, **video_part}, "prompt": "synthetic",
+            "generation": {"candidateCount": 1, "maxOutputTokens": 200, **generation}}
+    assert client.verified_token_bounds(model, body, tmp_path / "clip.mp4", 1) is None
+
+
+@pytest.mark.parametrize(("ledger_version", "usage"), [
+    (0, {"promptTokenCount": 1500}),
+    (0, {"promptTokenCount": 1500, "totalTokenCount": 1500}),
+    (1, {"promptTokenCount": 1500, "totalTokenCount": 1500}),
+])
+def test_older_ledger_reopens_incomplete_settlement(tmp_path, ledger_version, usage):
     video = tmp_path / "clip.mp4"
     video.touch()
     ledger = tmp_path / "requests.sqlite3"
@@ -223,13 +271,17 @@ def test_older_ledger_reopens_incomplete_settlement(tmp_path):
     body = {"generation": {"maxOutputTokens": 200}, "prompt": "previous"}
     request = key_for([gemini.scope, settings.flash_model, body, digest(video)])
     with sqlite3.connect(ledger) as db:
-        db.execute("PRAGMA user_version = 0")
+        db.execute(f"PRAGMA user_version = {ledger_version}")
         db.execute("INSERT INTO calls VALUES (?, ?, ?, ?, ?, ?, ?)", (
             request, settings.flash_model, 15_600_000, 2_250_000, 1500, 0,
-            json.dumps({"usageMetadata": {"promptTokenCount": 1500}}),
+            json.dumps({
+                "usageMetadata": usage,
+                "candidates": [{"content": {"parts": [{"text": "{}"}]}}],
+            }),
         ))
-    with pytest.raises(BudgetStop, match="unresolved billing"):
-        BudgetedGemini(ledger, settings, vertex).call(settings.flash_model, {**body, "prompt": "new"}, video, 1)
+    for prompt in ("previous", "new"):
+        with pytest.raises(BudgetStop, match="unresolved billing"):
+            BudgetedGemini(ledger, settings, vertex).call(settings.flash_model, {**body, "prompt": prompt}, video, 1)
     with sqlite3.connect(ledger) as db:
         assert db.execute("SELECT reserved_nanos, actual_nanos FROM calls").fetchone() == (15_600_000, None)
     assert vertex.calls == 0

@@ -177,5 +177,83 @@ def test_segment_marks_unsupported_reversal_at_seam(tmp_path, monkeypatch):
     run(video, LABELS, output, tmp_path / "cache", settings, 80, gemini=object())
     rows = json.loads((output / "timeline.json").read_text())["main"]
     assert [r["label"] for r in rows] == ["waiting", "unknown", "walking"]
-    assert any(r["reason"] == "unsupported_merged_reversal"
+    assert any(r["reason"] == "unsupported_merged_transition" and r["time_s"] == 40
                for r in json.loads((output / "segment_anomalies.json").read_text()))
+
+
+@pytest.fixture
+def integrate_segment_replies(tmp_path, monkeypatch):
+    video = tmp_path / "input.mp4"
+    video.touch()
+    output = tmp_path / "output"
+    monkeypatch.setattr("tas_proto.elemental.__main__.propose_split",
+                        lambda video, source, window, *args: Split(window, 40, "STOP"))
+
+    def integrate_replies(left, right, hand=None):
+        def observe(video, source, window, model, *args):
+            spans = right if window.start else left
+            hands = {"left": [], "right": []}
+            main = spans
+            if hand:
+                hands[hand] = spans
+                main = ([Span(0, 40, "waiting"), Span(40, 55, "walking")] if not window.start else
+                        [Span(25, 40, "waiting"), Span(40, 80, "walking")])
+            return Observation(window, model, False, main, hands)
+
+        monkeypatch.setattr("tas_proto.elemental.__main__.observe", observe)
+        run(video, LABELS, output, tmp_path / "cache", Settings(mode="segment"), 80, gemini=object())
+        timeline = json.loads((output / "timeline.json").read_text())
+        anomalies = json.loads((output / "segment_anomalies.json").read_text())
+        return timeline, [item for item in anomalies if item.get("reason") != "no_argon_transition_near_flash_split"]
+
+    return integrate_replies
+
+
+def test_segment_keeps_agreement_between_separate_short_actions(integrate_segment_replies):
+    timeline, anomalies = integrate_segment_replies(
+        [Span(0, 26, "waiting"), Span(26, 27, "walking"), Span(27, 55, "waiting")],
+        [Span(25, 53, "waiting"), Span(53, 54, "walking"), Span(54, 80, "waiting")],
+    )
+    assert [(r["start_s"], r["end_s"], r["label"], r["needs_review"]) for r in timeline["main"]] == [
+        (0, 26, "waiting", False), (26, 27, "unknown", True), (27, 53, "waiting", False),
+        (53, 54, "unknown", True), (54, 80, "waiting", False),
+    ]
+    assert [(r["start_s"], r["end_s"]) for r in anomalies] == [(26, 27), (53, 54)]
+    assert all(r["needs_review"] for r in anomalies)
+
+
+@pytest.mark.parametrize(("right_cut", "right_label", "unknown_end"), [
+    (42, "rework", 55),
+    (27, "walking", 27),
+])
+def test_segment_checks_disagreement_from_before_the_overlap(
+        integrate_segment_replies, right_cut, right_label, unknown_end):
+    timeline, anomalies = integrate_segment_replies(
+        [Span(0, 24, "waiting"), Span(24, 55, "walking")],
+        [Span(25, right_cut, "waiting"), Span(right_cut, 80, right_label)],
+    )
+    assert [(r["start_s"], r["end_s"], r["label"]) for r in timeline["main"]] == [
+        (0, 24, "waiting"), (24, 25, "walking"), (25, unknown_end, "unknown"), (unknown_end, 80, right_label),
+    ]
+    assert timeline["main"][2]["needs_review"]
+    assert [(r["start_s"], r["end_s"]) for r in anomalies] == [(25, unknown_end)]
+
+
+@pytest.mark.parametrize("hand", ["left", "right"])
+def test_segment_flags_hand_conflict_without_creating_events_in_gaps(integrate_segment_replies, hand):
+    timeline, anomalies = integrate_segment_replies(
+        [Span(30, 39, "waiting"), Span(39, 55, "rework", object="lever")],
+        [Span(30, 42, "waiting"), Span(42, 72, "rework", object="lever")], hand,
+    )
+    assert [(r["start_s"], r["end_s"], r["label"]) for r in timeline["main"]] == [
+        (0, 40, "waiting"), (40, 80, "walking"),
+    ]
+    assert timeline["micro_events"] == [
+        {"start_s": 30, "end_s": 39, "label": "waiting", "needs_review": False,
+         "hand": hand, "object": "", "position": ""},
+        {"start_s": 39, "end_s": 42, "label": "unknown", "needs_review": True,
+         "hand": hand, "object": "", "position": ""},
+        {"start_s": 42, "end_s": 72, "label": "rework", "needs_review": False,
+         "hand": hand, "object": "lever", "position": ""},
+    ]
+    assert [(r["start_s"], r["end_s"], r["hand"], r["needs_review"]) for r in anomalies] == [(39, 42, hand, True)]

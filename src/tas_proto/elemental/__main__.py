@@ -14,9 +14,9 @@ from .config import Settings, load_settings, read_labels
 from .gemini import BudgetedGemini, BudgetStop, read_prices
 from .media import digest, duration_of, scan_windows, write_json, write_text
 from .observe import observe
-from .segment import (argon_windows, check_merged_timeline, coarse_windows, propose_split, reconcile, resolve_segment,
+from .segment import (argon_windows, coarse_windows, integrate_segment, propose_split, reconcile,
                       segment_anomalies, segment_plan)
-from .timeline import argon_checks, extract_candidates, integrate, plan_checks, resolve, zoom_window
+from .timeline import argon_checks, extract_candidates, integrate, plan_checks, zoom_window
 
 
 LOG = logging.getLogger(__name__)
@@ -109,8 +109,7 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
             write_json(output / "chunks.json", [{"model": model, **asdict(window)} for model, window in windows])
             read_stage("argon_segments", windows, argon)
             anomalies = segment_anomalies(splits, argon, settings)
-            combined, disputes = reconcile(argon, settings.min_confidence)
-            resolver = resolve_segment
+            combined = reconcile(argon, settings.min_confidence)
             manifest.update(flash_split_windows=len(splits), argon_segments=len(argon),
                             incomplete_responses=sum(item.finish_reason not in {"STOP", "NO_ELIGIBLE_FRAME"}
                                                      for item in splits + argon))
@@ -133,7 +132,6 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
             write_json(output / "argon_selection.json", sorted(selected))
             read_stage("argon_checks", [(settings.argon_model, zooms[index]) for index in sorted(selected)], argon)
             combined = coarse + flashes + argon
-            resolver = resolve
             audits = [{"start_s": check.start, "end_s": check.end, "finish_reason": flash.finish_reason,
                        "new_transition_times_s": [b.start for a, b in zip(flash.main, flash.main[1:])
                                                   if a.label != b.label and "unknown" not in (a.label, b.label)
@@ -145,17 +143,22 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
                             audit_checks=len(audits),
                             incomplete_responses=sum(item.finish_reason != "STOP" for item in combined))
 
-        main = integrate(combined, duration, settings.min_confidence, argon_model=settings.argon_model,
-                         resolver=resolver)
         if segment:
-            main, merge_anomalies = check_merged_timeline(main, argon, disputes, settings.min_confidence)
+            main, merge_anomalies = integrate_segment(combined, duration, settings)
             anomalies.extend(merge_anomalies)
+            micro = []
+            for hand in ("left", "right"):
+                hand_rows, hand_anomalies = integrate_segment(combined, duration, settings, hand)
+                micro.extend(hand_rows)
+                anomalies.extend(hand_anomalies)
             write_json(output / "segment_anomalies.json", anomalies)
             manifest["anomalies"] = len(anomalies)
-        micro = sorted([row for hand in ("left", "right")
-                        for row in integrate(combined, duration, settings.min_confidence, hand,
-                                             argon_model=settings.argon_model, resolver=resolver)],
-                       key=lambda row: (row["start_s"], row["hand"]))
+        else:
+            main = integrate(combined, duration, settings.min_confidence, argon_model=settings.argon_model)
+            micro = [row for hand in ("left", "right")
+                     for row in integrate(combined, duration, settings.min_confidence, hand,
+                                          argon_model=settings.argon_model)]
+        micro.sort(key=lambda row: (row["start_s"], row["hand"]))
         write_json(output / "timeline.json", {"duration_s": duration, "main": main, "micro_events": micro})
         time_fields = ["start_s", "end_s", "label", "needs_review"]
         write_csv(output / "timeline.csv", main, time_fields)

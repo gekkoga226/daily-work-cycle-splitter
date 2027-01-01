@@ -1,14 +1,17 @@
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass, replace
+from operator import itemgetter
 from pathlib import Path
 
 from .config import Settings
 from .gemini import NANOS, estimate_input_tokens, read_prices, token_charge
 from .media import Window, render
 from .observe import Observation, Span, decode_reply, request_for
+from .timeline import integrate
 
 
 @dataclass(frozen=True)
@@ -134,12 +137,20 @@ def merge_pair(left: Span, right: Span, left_window: Window, right_window: Windo
 def merge_overlap(left: list[Span], right: list[Span], lw: Window, rw: Window) -> None:
     if lw.end <= rw.start:
         return
+
+    def isolated(spans, index, window):
+        span = spans[index]
+        frame = 1 / window.fps
+        return ((index == 0 or spans[index - 1].end < span.start - frame)
+                and (index + 1 == len(spans) or spans[index + 1].start > span.end + frame))
+
     candidates = []
     for i, a in enumerate(left):
-        if a.end <= rw.start:
+        if a.end <= rw.start or not isolated(left, i, lw):
             continue
         for j, b in enumerate(right):
-            if min(a.end, b.end, lw.end) <= max(a.start, b.start, rw.start):
+            if (min(a.end, b.end, lw.end) <= max(a.start, b.start, rw.start)
+                    or not isolated(right, j, rw)):
                 continue
             merged = merge_pair(a, b, lw, rw)
             if merged:
@@ -167,83 +178,120 @@ def transitions_in_overlap(spans: list[Span], start: float, end: float, threshol
     return transitions
 
 
-def reconcile_transitions(left: Observation, right: Observation, threshold: float) -> list[tuple[float, float]]:
-    start, end = right.window.start, left.window.end
+def reconcile_transitions(left: list[Span], right: list[Span], lw: Window, rw: Window, threshold: float) -> None:
+    start, end = rw.start, lw.end
     if start >= end:
-        return []
-    first = transitions_in_overlap(left.main, start, end, threshold)
-    second = transitions_in_overlap(right.main, start, end, threshold)
-    tolerance = max(1 / left.window.fps, 1 / right.window.fps)
-    disputes = []
-    # Repeated transitions can be paired in order when both observations have
-    # the same count. Crossed matches or unmatched transitions stay independent.
-    pairs = sorted((a, b) for labels in first.keys() & second.keys()
-                   if len(first[labels]) == len(second[labels])
-                   for a, b in zip(first[labels], second[labels]))
+        return
+    first = transitions_in_overlap(left, start, end, threshold)
+    second = transitions_in_overlap(right, start, end, threshold)
+    tolerance = max(1 / lw.fps, 1 / rw.fps) + 1e-9
+
+    def nearby(transitions, time):
+        lo = bisect_left(transitions, time - tolerance, key=itemgetter(1))
+        hi = bisect_right(transitions, time + tolerance, key=itemgetter(1))
+        return transitions[lo:hi]
+
+    pairs = []
+    for labels in first.keys() & second.keys():
+        for a in first[labels]:
+            matches = nearby(second[labels], a[1])
+            if len(matches) == 1 and len(nearby(first[labels], matches[0][1])) == 1:
+                pairs.append((a, matches[0]))
+    pairs.sort()
     for index, ((i, a_time, a_conf), (j, b_time, b_conf)) in enumerate(pairs):
         if a_time == b_time:
             continue
-        earliest, latest = sorted((a_time, b_time))
-        crosses = ((index > 0 and pairs[index - 1][1][0] >= j)
-                   or (index + 1 < len(pairs) and pairs[index + 1][1][0] <= j))
-        left_before, left_after = left.main[i:i + 2]
-        right_before, right_after = right.main[j:j + 2]
-        time = b_time if b_conf > a_conf else a_time
-        if (crosses or latest - earliest > tolerance + 1e-9
-                or not max(left_before.start, right_before.start) < time < min(left_after.end, right_after.end)):
-            disputes.append((earliest, latest))
+        if ((index > 0 and pairs[index - 1][1][0] >= j)
+                or (index + 1 < len(pairs) and pairs[index + 1][1][0] <= j)):
             continue
-        left.main[i:i + 2] = [replace(left_before, end=time), replace(left_after, start=time)]
-        right.main[j:j + 2] = [replace(right_before, end=time), replace(right_after, start=time)]
-    return disputes
+        time = b_time if b_conf > a_conf else a_time
+        if max(left[i].start, right[j].start) < time < min(left[i + 1].end, right[j + 1].end):
+            left[i:i + 2] = [replace(left[i], end=time), replace(left[i + 1], start=time)]
+            right[j:j + 2] = [replace(right[j], end=time), replace(right[j + 1], start=time)]
 
 
-def reconcile(observations: list[Observation], threshold: float) -> tuple[list[Observation], list[tuple[float, float]]]:
+def reconcile(observations: list[Observation], threshold: float) -> list[Observation]:
     joined = [replace(item, main=item.main.copy(), hands={hand: spans.copy() for hand, spans in item.hands.items()})
               for item in observations]
-    disputes = []
     for left, right in zip(joined, joined[1:]):
-        disputes.extend(reconcile_transitions(left, right, threshold))
-        merge_overlap(left.main, right.main, left.window, right.window)
+        reconcile_transitions(left.main, right.main, left.window, right.window, threshold)
         for hand in ("left", "right"):
+            reconcile_transitions(left.hands[hand], right.hands[hand], left.window, right.window, threshold)
             merge_overlap(left.hands[hand], right.hands[hand], left.window, right.window)
-    return joined, disputes
+    return joined
 
 
-def resolve_segment(active, threshold: float, argon_model: str) -> tuple[str, str, str]:
-    usable = [(span, owns) for span, observation, owns in active
-              if observation.model == argon_model and span.confidence >= threshold]
-    spans = [span for span, owns in usable if owns] or [span for span, _ in usable]
-    if len({span.label for span in spans}) != 1:
-        return "unknown", "", ""
-    best = max(spans, key=lambda span: span.confidence)
-    return best.label, best.object, best.position
+def integrate_segment(observations: list[Observation], duration: float, settings: Settings,
+                      hand: str | None = None) -> tuple[list[dict], list[dict]]:
+    threshold = settings.min_confidence
+    disagreements = []
+    agreement = []
 
+    def resolve_interval(start, end, active):
+        usable = [(span, item, owns) for span, item, owns in active
+                  if item.model == settings.argon_model and span.confidence >= threshold]
+        known = [(span, item) for span, item, _ in usable if span.label != "unknown"]
+        labels = {span.label for span, _ in known}
+        if len({id(item) for _, item in known}) > 1:
+            if len(labels) > 1:
+                if disagreements and disagreements[-1][1] == start:
+                    disagreements[-1] = (disagreements[-1][0], end)
+                else:
+                    disagreements.append((start, end))
+                return "unknown", "", ""
+            agreement.append((start, end))
+        spans = [span for span, _, owns in usable if owns] or [span for span, _, _ in usable]
+        if len({span.label for span in spans}) != 1:
+            return "unknown", "", ""
+        best = max(spans, key=lambda span: span.confidence)
+        return best.label, best.object, best.position
 
-def check_merged_timeline(rows: list[dict], observations: list[Observation], disputes: list[tuple[float, float]],
-                          threshold: float) -> tuple[list[dict], list[dict]]:
+    rows = integrate(observations, duration, threshold, hand, resolve_interval=resolve_interval)
     anomalies = [{"reason": "argon_transition_disagreement", "start_s": start, "end_s": end, "needs_review": True}
-                 for start, end in sorted(set(disputes))]
-    overlaps = [(right.window.start, left.window.end)
-                for left, right in zip(observations, observations[1:])]
-    observed = defaultdict(list)
-    for item in observations:
-        for a, b, c in zip(item.main, item.main[1:], item.main[2:]):
-            if a.label == c.label and visible_transition(a, b, threshold) and visible_transition(b, c, threshold):
-                observed[a.label, b.label].append((b.start, b.end, 1 / item.window.fps))
-    for before, middle, after in zip(rows, rows[1:], rows[2:]):
-        a, b = before["label"], middle["label"]
-        start, end = middle["start_s"], middle["end_s"]
-        if (after["label"] == a and "unknown" not in (a, b)
-                and any(lo <= start < end <= hi for lo, hi in overlaps)
-                and not any(abs(start - s) <= tol and abs(end - e) <= tol for s, e, tol in observed[a, b])):
-            anomalies.append({"reason": "unsupported_merged_reversal", "start_s": start, "end_s": end,
-                              "needs_review": True})
+                 for start, end in disagreements]
+    unsupported = list(unsupported_handoffs(rows, observations, agreement, threshold, hand))
+    anomalies.extend({"reason": "unsupported_merged_transition", "start_s": start, "end_s": end,
+                      "time_s": time, "needs_review": True} for start, time, end in unsupported)
+    if hand:
+        for item in anomalies:
+            item["hand"] = hand
+    return mark_unknown(rows, [(start, end) for start, _, end in unsupported]), anomalies
 
-    # Cut the disputed intervals out of the finished rows and coalesce them
-    # with adjoining unknown rows so the timeline still covers the input once.
+
+def unsupported_handoffs(rows, observations, agreement, threshold, hand):
+    handoffs = {}
+    for left, right in zip(observations, observations[1:]):
+        lw, rw = left.window, right.window
+        if lw.core_end == rw.core_start:
+            time = lw.core_end
+            handoffs[time] = (min(rw.start, time - 1 / lw.fps), max(lw.end, time + 1 / rw.fps))
+
+    observed = set()
+    for item in observations:
+        spans = item.hands[hand] if hand else item.main
+        observed.update((a.end, a.label, b.label) for a, b in zip(spans, spans[1:])
+                        if a.end in handoffs and visible_transition(a, b, threshold))
+    for before, after in zip(rows, rows[1:]):
+        time = before["end_s"]
+        a, b = before["label"], after["label"]
+        if (time not in handoffs or time != after["start_s"] or a == b or "unknown" in (a, b)
+                or (time, a, b) in observed):
+            continue
+        lo, hi = handoffs[time]
+        # Agreement on either side of a handoff remains usable even when the
+        # combined change itself is missing from every individual observation.
+        left = bisect_right(agreement, time, key=itemgetter(1))
+        right = bisect_left(agreement, time, key=itemgetter(0))
+        start = max(lo, before["start_s"], agreement[left - 1][1] if left else lo)
+        end = min(hi, after["end_s"], agreement[right][0] if right < len(agreement) else hi)
+        yield start, time, end
+
+
+def mark_unknown(rows: list[dict], intervals: list[tuple[float, float]]) -> list[dict]:
+    if not intervals:
+        return rows
     unknowns = []
-    for start, end in sorted((item["start_s"], item["end_s"]) for item in anomalies):
+    for start, end in sorted(intervals):
         if unknowns and start <= unknowns[-1][1]:
             unknowns[-1] = (unknowns[-1][0], max(unknowns[-1][1], end))
         else:
@@ -252,26 +300,32 @@ def check_merged_timeline(rows: list[dict], observations: list[Observation], dis
     interval = next(remaining, None)
     checked = []
 
-    def append(start, end, label):
+    def append(start, end, row, unknown=False):
         if start >= end:
             return
-        if checked and checked[-1]["label"] == label and checked[-1]["end_s"] == start:
+        item = {**row, "start_s": start, "end_s": end}
+        if unknown:
+            item.update(label="unknown", needs_review=True)
+            if "hand" in item:
+                item.update(object="", position="")
+        if (checked and checked[-1]["end_s"] == start
+                and all(checked[-1][key] == value for key, value in item.items() if key not in {"start_s", "end_s"})):
             checked[-1]["end_s"] = end
         else:
-            checked.append({"start_s": start, "end_s": end, "label": label, "needs_review": label == "unknown"})
+            checked.append(item)
 
     for row in rows:
         start, end = row["start_s"], row["end_s"]
         while interval is not None and interval[0] < end:
             lo, hi = interval
-            append(start, min(lo, end), row["label"])
-            append(max(start, lo), min(hi, end), "unknown")
+            append(start, min(lo, end), row)
+            append(max(start, lo), min(hi, end), row, unknown=True)
             start = max(start, hi)
             if hi > end:
                 break
             interval = next(remaining, None)
-        append(start, end, row["label"])
-    return checked, anomalies
+        append(start, end, row)
+    return checked
 
 
 def segment_anomalies(splits: list[Split], observations: list[Observation], settings: Settings) -> list[dict]:

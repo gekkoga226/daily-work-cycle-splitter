@@ -294,7 +294,7 @@ uv run tas-ui
 
 1サイクル分の動画を渡すと、作業の切り替わりを検出し、各区間に作業名を付けます。手や物の観測にはGeminiを使います。FFmpegは音声を外し、画像を等間隔に取り出して番号を付けます。
 
-現在のVertex AI接続では、要求ごとのトークン数の上限を確認できないため、新規送信は認証前に停止します。以下の手順でローカルの見積もりを実行できます。
+対応するモデルと接続先では、送信するたびに公式のトークン上限から費用を予約します。上限を確認できない場合や、これまでの使用額と予約額の合計が予算に達する場合は認証前に止めます。`--plan` で映像を送らずに見積もれます。
 
 ### 準備
 
@@ -332,7 +332,7 @@ python -m tas_proto.elemental 'D:\videos\cycle.mp4' `
 
 Argonで見直す上限は、候補を含む窓の総数に既定の20%を掛け、端数を切り上げて求めます。候補のない抜き取り窓は分母から外します。例えば候補を含む窓が11件なら、上限は3件です。
 
-Flashは `gemini-3.8-flash`、Argonは `gemini-4-argon` です。既定はVertex AIの `global` とADCです。モデルIDは `TAS_FLASH_MODEL` と `TAS_ARGON_MODEL` で指定でき、変更先に対応する単価も必要です。Argonは `global` で実行します。Argonの提供先に日本の拠点はありません。国内処理が必須の映像を扱うときは、管理者とFlashの処理先を確認してください。 [Flashの提供地域](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)・[Argonの提供地域](https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon)
+Flashは `gemini-3.8-flash`、Argonは `gemini-4-argon` です。既定はVertex AIの `global` とADCです。新規送信を予約できる接続先はFlashが `global`、`us`、`eu`、Argonが `global` です。モデルIDを `TAS_FLASH_MODEL` や `TAS_ARGON_MODEL` で変更する場合は、そのモデルの単価と上限の根拠が必要です。国内処理が必須の映像を扱うときは、管理者と処理先を確認してください。 [Flashの提供地域](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)・[Argonの提供地域](https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon)
 
 `--config` でTOML設定を渡せます。キーは環境変数名から `TAS_` を外し、小文字にした名前です。環境変数、`--tier` の順にファイルの設定を上書きします。例えば `chunk_s = 60` で1回に見る範囲を短くできます。
 
@@ -353,9 +353,9 @@ python -m tas_proto.elemental 'D:\videos\cycle.mp4' `
 | `TAS_SEGMENT_OVERLAP_S` | 30秒（隣接する入力の重なり全体） |
 | `TAS_SEGMENT_MAX_S` | 1,800秒（重なりを含む1回の入力上限） |
 
-隣り合う観測で切り替わり前後の作業名が一致し、時刻の差が1フレーム以内なら、前の作業の終了と次の作業の開始に同じ時刻を使います。差がそれより大きい範囲や、もとの観測で裏付けられない往復は `unknown` にします。観測窓の端で途切れた境界には隣の観測で見えた時刻を使います。
+主な作業と左右の手をそれぞれ照合します。切り替わり前後の作業名が一致し、1フレーム以内に対応する切り替わりが一つずつあれば、同じ時刻にそろえます。両方の観測が一致した区間は残し、作業名が食い違う区間や、担当の切り替えで生じた裏付けのない境界の周囲は `unknown` にします。手の観測がない時間は手の記録を作りません。
 
-確認用の出力は、分割候補を記録する `flash_splits.json`、Argonの観測を記録する `argon_segments.json`、要確認箇所を記録する `segment_anomalies.json` です。切り替わり時刻の不一致、統合で生じた往復、Flashの分割時刻の近くでArgonが切り替わりを検出できなかった箇所を要確認として記録します。
+確認用の出力は、分割候補を記録する `flash_splits.json`、Argonの観測を記録する `argon_segments.json`、要確認箇所を記録する `segment_anomalies.json` です。要確認の理由と時刻を残し、手の記録には `hand` で左右を示します。Flashの分割時刻の近くでArgonが切り替わりを検出できなかった箇所も記録します。
 
 区間分析の `plan.json` の `reservation_usd` は、Flashが各窓に分割点を1つ返す場合まで見込んだ計画用の試算です。重なりと、出力や推論に使うトークンの想定を含みます。
 
@@ -376,9 +376,9 @@ python -m tas_proto.elemental.evaluate --truth 'D:\data\truth.csv' `
 
 ### 費用の上限と80分の目安
 
-トークンはモデルの使用量を数える単位です。区間分析の計画では、画像1枚あたり1,120トークンを見積もりに使います。送信前に費用を確保するには、画像や指示文を含む入力と、推論を含む出力の両方について、確認できるトークン数の上限が必要です。
+トークンはモデルの使用量を数える単位です。`--plan` は1フレームあたり1,120トークンを仮定して試算します。送信前の予約では、映像、各画像の時刻情報、指示文、応答形式などを含む入力全体に対して、両モデルの上限1,048,576トークンを使います。出力は推論を含み、要求で指定した `maxOutputTokens` で予約します。Argonの入力と出力は同じ上限を共有します。予約では入力に上限全体を見込むため、短い映像でも一時的に大きな予算枠が必要です。 [Flashの上限](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)・[Argonの上限](https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon)・[出力の設定](https://docs.cloud.google.com/gemini/platform/models/capabilities/content-generation-parameters)
 
-`TAS_BUDGET_JPY` を `TAS_JPY_PER_USD` で米ドルに換算し、`TAS_BUDGET_USD` と比べて低い方を適用します。既定はそれぞれ1,000円、1ドル165円、6.50ドルです。応答から入力と出力の使用量を確定できないときは、キャッシュ先のSQLiteに確保した額を残します。同じ費用記録では再送と新規送信を止めます。同じ予算の記録には共通の `--cache-dir` を使います。ログに出る金額は使用量と単価表に基づく推定額です。請求額は為替、税、割引などでも変わります。 [Vertex AIの料金表](https://cloud.google.com/model-garden/pricing)
+`TAS_BUDGET_JPY` を `TAS_JPY_PER_USD` で米ドルに換算し、`TAS_BUDGET_USD` と比べて低い方を適用します。既定はそれぞれ1,000円、1ドル165円、6.50ドルです。送信時に単価表を指定した場合は、同梱のStandard PayGo単価と比べて高い方を使います。使用量が欠けている場合や、回答本文があるのに出力がゼロの場合は、費用記録に予約額を残します。同じ費用記録では再送と新規送信を止めます。同じ予算の記録には共通の `--cache-dir` を使います。ログに出る金額は使用量と単価表に基づく推定額です。請求額は為替、税、割引などでも変わります。 [Vertex AIの料金表](https://cloud.google.com/model-garden/pricing)
 
 | 水準 | AstraクロスレビューのBatch試算 | OpusクロスレビューのBatch試算 | 実装のオンライン見積もり |
 | --- | ---: | ---: | ---: |

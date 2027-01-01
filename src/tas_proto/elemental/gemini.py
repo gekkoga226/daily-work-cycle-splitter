@@ -21,6 +21,14 @@ from .media import MAX_INLINE_BYTES, digest, key_for
 
 LOG = logging.getLogger(__name__)
 NANOS = 10**9
+# These context limits include all input modalities and request overhead.
+# https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash
+# https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon
+MODEL_INPUT_LIMIT = 1_048_576
+OUTPUT_LIMITS = {"gemini-3.8-flash": 65_536, "gemini-4-argon": 32_768}
+STANDARD_LOCATIONS = {"gemini-3.8-flash": {"global", "us", "eu"}, "gemini-4-argon": {"global"}}
+CERTIFIED_GENERATION_FIELDS = {"candidateCount", "maxOutputTokens", "mediaResolution", "thinkingConfig",
+                               "responseMimeType", "responseSchema"}
 
 
 class BudgetStop(RuntimeError):
@@ -37,6 +45,7 @@ class VertexClient:
         if not settings.project:
             raise ValueError("Set TAS_PROJECT to your Vertex AI project ID")
         location = settings.location
+        self.location = location
         host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
         self.endpoint = (f"https://{host}/v1beta1/projects/{settings.project}/locations/"
                          f"{location}/publishers/google/models/")
@@ -44,6 +53,27 @@ class VertexClient:
         self._token = ""
         self._refresh_at = 0.0
         self._opener = build_opener(NoRedirect())
+
+    def verified_token_bounds(self, model: str, body: dict, video: Path, frame_count: int) -> tuple[int, int] | None:
+        # Only certify the single, foreground, static request built by generate.
+        if self.location not in STANDARD_LOCATIONS.get(model, ()):
+            return None
+        video_part = body.get("video")
+        if not isinstance(video_part, dict) or video_part.keys() != {"videoMetadata"}:
+            return None
+        metadata = video_part["videoMetadata"]
+        if not isinstance(metadata, dict) or metadata.keys() != {"fps"}:
+            return None
+        config = body.get("generation")
+        if not isinstance(config, dict) or config.keys() - CERTIFIED_GENERATION_FIELDS:
+            return None
+        candidates, output = config.get("candidateCount"), config.get("maxOutputTokens")
+        if (type(candidates) is not int or candidates != 1 or type(output) is not int
+                or not 0 < output <= OUTPUT_LIMITS[model]):
+            return None
+        # Argon shares its context with output. Keeping the full context as
+        # the input bound is safe even when the response ends early.
+        return MODEL_INPUT_LIMIT, output
 
     def prepare(self) -> None:
         if time.monotonic() >= self._refresh_at:
@@ -69,7 +99,7 @@ class VertexClient:
         payload = {"contents": [{"role": "user", "parts": [{"text": body["prompt"]}, video_part]}],
                    "generationConfig": body["generation"]}
         request = Request(self.endpoint + model + ":generateContent", data=json.dumps(payload).encode(),
-                          headers={"Authorization": "Bearer " + self._token,
+                          headers={"Authorization": "Bearer " + self._token, "X-Vertex-AI-LLM-Request-Type": "shared",
                                    "Content-Type": "application/json"}, method="POST")
         try:
             with self._opener.open(request, timeout=300) as response:
@@ -92,10 +122,16 @@ def token_charge(input_tokens: int, output_tokens: int, rate: dict) -> int:
     return int((dollars * (NANOS // 10**6)).to_integral_value(rounding=ROUND_CEILING))
 
 
-def read_prices(settings: Settings) -> dict:
-    file = Path(settings.pricing_file) if settings.pricing_file else Path(__file__).with_name("pricing.toml")
+def load_rates(file: Path, location: str) -> dict:
     prices = tomllib.loads(file.read_text(encoding="utf-8"), parse_float=Decimal)
-    rates = prices["global" if settings.location == "global" else "regional"]
+    return prices["global" if location == "global" else "regional"]
+
+
+def read_prices(settings: Settings, *, standard_floor: bool = False) -> dict:
+    standard_file = Path(__file__).with_name("pricing.toml")
+    file = Path(settings.pricing_file) if settings.pricing_file else standard_file
+    rates = load_rates(file, settings.location)
+    minimum = load_rates(standard_file, settings.location) if standard_floor and settings.pricing_file else {}
     models = {settings.flash_model}
     if settings.mode == "segment" or settings.tier == "full" or (
             settings.tier == "standard" and settings.argon_fraction):
@@ -105,7 +141,7 @@ def read_prices(settings: Settings) -> dict:
             value = Decimal(rates.get(model, {}).get(field, 0))
             if not value.is_finite() or value <= 0:
                 raise ValueError(f"Missing positive {field} price for {model}")
-            rates[model][field] = value
+            rates[model][field] = max(value, minimum.get(model, {}).get(field, 0))
     return rates
 
 
@@ -126,22 +162,38 @@ def confirmed_usage(response: dict) -> tuple[int, int] | None:
             return None
     if not prompt:
         return None
-    if total is not None:
-        output = total - prompt
-        if output >= (candidates or 0) + (thoughts or 0):
-            return prompt, output
-    elif candidates is not None and thoughts is not None:
-        return prompt, candidates + thoughts
-    return None
+    reported_output = (candidates or 0) + (thoughts or 0)
+    if total is None and (candidates is None or thoughts is None):
+        return None
+    output = total - prompt if total is not None else reported_output
+    if output < reported_output:
+        return None
+    replies = response.get("candidates", [])
+    if not isinstance(replies, list):
+        return None
+    for candidate in replies:
+        content = candidate.get("content", {}) if isinstance(candidate, dict) else None
+        parts = content.get("parts", []) if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            return None
+        for part in parts:
+            if not isinstance(part, dict):
+                return None
+            if not part.get("text"):
+                continue
+            own, other = (thoughts, candidates) if part.get("thought") else (candidates, thoughts)
+            if own == 0 or output <= (other or 0):
+                return None
+    return prompt, output
 
 
 class BudgetedGemini:
     def __init__(self, path: Path, settings: Settings, client=None):
         self.path = path
-        self.rates = read_prices(settings)
+        self.client = client if client is not None else VertexClient(settings)
+        self.rates = read_prices(settings, standard_floor=isinstance(self.client, VertexClient))
         self.limit = min(Decimal(str(settings.budget_usd)),
                          Decimal(str(settings.budget_jpy)) / Decimal(str(settings.jpy_per_usd))) * NANOS
-        self.client = client or VertexClient(settings)
         self._send_lock = Lock()
         self.scope = [settings.project, settings.location, settings.auth, "v1beta1"]
         with closing(sqlite3.connect(path, timeout=30)) as db, db:
@@ -149,8 +201,8 @@ class BudgetedGemini:
             db.execute("""CREATE TABLE IF NOT EXISTS calls (
                 request_id TEXT PRIMARY KEY, model TEXT NOT NULL, reserved_nanos INTEGER NOT NULL,
                 actual_nanos INTEGER, prompt_tokens INTEGER, output_tokens INTEGER, response TEXT)""")
-            if db.execute("PRAGMA user_version").fetchone()[0] == 0:
-                # Older code could settle a reservation with incomplete usage.
+            if db.execute("PRAGMA user_version").fetchone()[0] < 2:
+                # Earlier versions could settle incomplete or contradictory usage.
                 for request_id, response in db.execute(
                         "SELECT request_id, response FROM calls WHERE actual_nanos IS NOT NULL").fetchall():
                     try:
@@ -160,7 +212,7 @@ class BudgetedGemini:
                     if usage is None:
                         db.execute("""UPDATE calls SET actual_nanos = NULL, prompt_tokens = NULL, output_tokens = NULL
                                       WHERE request_id = ?""", (request_id,))
-                db.execute("PRAGMA user_version = 1")
+                db.execute("PRAGMA user_version = 2")
 
     def call(self, model: str, body: dict, video: Path, frame_count: int) -> dict:
         with self._send_lock:
@@ -183,8 +235,7 @@ class BudgetedGemini:
                     raise BudgetStop("A prior response exceeded its reservation. Review the usage ledger.")
                 if db.execute("SELECT 1 FROM calls WHERE actual_nanos IS NULL LIMIT 1").fetchone():
                     raise BudgetStop("A request has unresolved billing. Its reservation is retained; call skipped.")
-                # A transport can certify limits for this exact request. The
-                # live Vertex client has no verified bound for these payloads.
+                # A transport must certify limits for this exact request.
                 certify = getattr(self.client, "verified_token_bounds", None)
                 bounds = certify(model, body, video, frame_count) if certify is not None else None
                 if (not isinstance(bounds, tuple) or len(bounds) != 2
