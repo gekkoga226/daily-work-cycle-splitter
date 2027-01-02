@@ -128,10 +128,15 @@ class VertexClient:
             if self.auth == "adc-file" and not Path(os.environ.get("GOOGLE_APPLICATION_CREDENTIALS", "")).is_file():
                 raise RuntimeError("For adc-file, set GOOGLE_APPLICATION_CREDENTIALS to an existing ADC file")
             command = "gcloud.cmd" if os.name == "nt" else "gcloud"
-            auth = subprocess.run(
-                [command, "auth", "application-default", "print-access-token", "--quiet"],
-                capture_output=True, text=True, check=False, timeout=60,
-            )
+            try:
+                auth = subprocess.run(
+                    [command, "auth", "application-default", "print-access-token", "--quiet"],
+                    capture_output=True, text=True, check=False, timeout=60,
+                )
+            except FileNotFoundError:
+                raise RuntimeError(
+                    "gcloud CLI not found. Install Google Cloud CLI and run gcloud auth application-default login."
+                ) from None
             if auth.returncode or not auth.stdout.strip():
                 raise RuntimeError("ADC token unavailable. Run gcloud auth application-default login.")
             self._token = auth.stdout.strip()
@@ -170,6 +175,15 @@ def token_charge(input_tokens: int, output_tokens: int, rate: dict) -> int:
     return int((dollars * (NANOS // 10**6)).to_integral_value(rounding=ROUND_CEILING))
 
 
+def budget_limit_nanos(settings: Settings) -> Decimal:
+    return min(Decimal(str(settings.budget_usd)),
+               Decimal(str(settings.budget_jpy)) / Decimal(str(settings.jpy_per_usd))) * NANOS
+
+
+def vertex_model_certified(model: str, location: str) -> bool:
+    return location in STANDARD_LOCATIONS.get(model, ())
+
+
 def vertex_reservation(model: str, input_limit: int, output_limit: int, rate: dict) -> int:
     if model == Settings.argon_model:
         # Cost is linear in the output count at full context. Check both ends
@@ -177,6 +191,70 @@ def vertex_reservation(model: str, input_limit: int, output_limit: int, rate: di
         return max(token_charge(input_limit, 0, rate),
                    token_charge(input_limit - output_limit, output_limit, rate))
     return token_charge(input_limit, output_limit, rate)
+
+
+def call_reservation_nanos(model: str, output_limit: int, rate: dict) -> int:
+    return vertex_reservation(model, MODEL_INPUT_LIMIT, output_limit, rate)
+
+
+def summarize_send_order(steps: list[tuple[str, str, int, int, int]], settings: Settings) -> dict:
+    """Compute planning estimates and sequential Vertex reservation peaks in exact send order.
+
+    Each step is (stage, model, max_output_tokens, estimated_nanos, reserve_nanos).
+    """
+    limit_nanos = budget_limit_nanos(settings)
+    settled_nanos = 0
+    peak_required_nanos = 0
+    max_single_reserve_nanos = 0
+    groups: list[dict] = []
+    for stage, model, max_output_tokens, est_nanos, reserve_nanos in steps:
+        step_required = settled_nanos + reserve_nanos
+        peak_required_nanos = max(peak_required_nanos, step_required)
+        max_single_reserve_nanos = max(max_single_reserve_nanos, reserve_nanos)
+        settled_nanos += est_nanos
+        if (groups and groups[-1]["stage"] == stage and groups[-1]["model"] == model
+                and groups[-1]["max_output_tokens"] == max_output_tokens):
+            group = groups[-1]
+            group["calls"] += 1
+            group["_est_nanos"] += est_nanos
+            group["_peak_nanos"] = max(group["_peak_nanos"], step_required)
+        else:
+            groups.append({
+                "stage": stage,
+                "model": model,
+                "calls": 1,
+                "max_output_tokens": max_output_tokens,
+                "single_reservation_usd": round(reserve_nanos / NANOS, 6),
+                "single_reservation_jpy": round(reserve_nanos / NANOS * settings.jpy_per_usd, 2),
+                "_est_nanos": est_nanos,
+                "_peak_nanos": step_required,
+            })
+    peak_required_nanos = max(peak_required_nanos, settled_nanos)
+    send_order = []
+    for group in groups:
+        est_nanos = group.pop("_est_nanos")
+        peak_nanos = group.pop("_peak_nanos")
+        group["estimated_stage_usd"] = round(est_nanos / NANOS, 6)
+        group["peak_required_usd"] = round(peak_nanos / NANOS, 6)
+        group["peak_required_jpy"] = round(peak_nanos / NANOS * settings.jpy_per_usd, 2)
+        group["fits_budget"] = bool(peak_nanos < limit_nanos)
+        send_order.append(group)
+    budget_usd = min(settings.budget_usd, settings.budget_jpy / settings.jpy_per_usd)
+    certified = all(vertex_model_certified(model, settings.location) for _, model, _, _, _ in steps)
+    return {
+        "estimated_usd": round(settled_nanos / NANOS, 6),
+        "estimated_jpy": round(settled_nanos / NANOS * settings.jpy_per_usd, 2),
+        "max_single_reservation_usd": round(max_single_reserve_nanos / NANOS, 6),
+        "max_single_reservation_jpy": round(max_single_reserve_nanos / NANOS * settings.jpy_per_usd, 2),
+        "required_budget_usd": round(peak_required_nanos / NANOS, 6),
+        "required_budget_jpy": round(peak_required_nanos / NANOS * settings.jpy_per_usd, 2),
+        "budget_usd": budget_usd,
+        "budget_jpy": round(budget_usd * settings.jpy_per_usd, 2),
+        "jpy_per_usd": settings.jpy_per_usd,
+        "fits_budget": bool(peak_required_nanos < limit_nanos),
+        "certified_for_vertex": certified,
+        "send_order": send_order,
+    }
 
 
 def load_rates(file: Path, location: str) -> dict:
@@ -251,8 +329,7 @@ class BudgetedGemini:
         self.path = path
         self.client = client if client is not None else VertexClient(settings)
         self.rates = read_prices(settings, standard_floor=isinstance(self.client, VertexClient))
-        self.limit = min(Decimal(str(settings.budget_usd)),
-                         Decimal(str(settings.budget_jpy)) / Decimal(str(settings.jpy_per_usd))) * NANOS
+        self.limit = budget_limit_nanos(settings)
         self._send_lock = Lock()
         self.scope = [settings.project, settings.location, settings.auth, "v1beta1"]
         with closing(sqlite3.connect(path, timeout=30)) as db, db:

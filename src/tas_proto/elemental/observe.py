@@ -30,10 +30,22 @@ class Observation:
     finish_reason: str = "STOP"
 
 
+def includes_hands(settings: Settings) -> bool:
+    return settings.mode != "segment" or settings.segment_include_hands
+
+
 def request_for(window: Window, frame_count: int, labels: dict[str, str],
                 settings: Settings, model: str) -> dict:
     zoom = window.crop is not None
     segment = settings.mode == "segment"
+    include_hands = includes_hands(settings)
+    hand_instruction = (
+        "For left and right separately, give short visible hand actions in order using the person's own left/right; "
+        "omit uncertain hand attribution. Describe the visible object and its location briefly when identifiable. "
+        "Do not assume two indistinguishable objects are the same item. "
+        if include_hands else
+        "Output only main; do not include separate left or right hand micro-events. "
+    )
     prompt = (
         f"Segment this silent video into elemental work. "
         f"Use the overlaid frame numbers, 0 through {frame_count - 1}, sampled at {window.fps} fps. "
@@ -42,10 +54,8 @@ def request_for(window: Window, frame_count: int, labels: dict[str, str],
         "Prefer actual change to the workpiece and completed inspections over incidental movements. "
         "Preserve short actions, rework and A-B-A transitions. Use unknown when visibility or identity is "
         "insufficient. Only use waiting or walking when directly visible. Confidence is 0 to 1. "
-        "For left and right separately, give short visible hand actions in order using the person's own left/right; "
-        "omit uncertain hand attribution. Describe the visible object and its location briefly when identifiable. "
-        "Do not assume two indistinguishable objects are the same item. "
-        "The only allowed labels and their definitions follow.\n"
+        + hand_instruction
+        + "The only allowed labels and their definitions follow.\n"
         + json.dumps(labels, ensure_ascii=False)
     )
     if zoom:
@@ -57,9 +67,15 @@ def request_for(window: Window, frame_count: int, labels: dict[str, str],
 
     span = {"startFrame": {"type": "INTEGER"}, "endFrame": {"type": "INTEGER"},
             "label": {"type": "STRING", "enum": list(labels)}, "confidence": {"type": "NUMBER"}}
-    hand = {**span, "object": {"type": "STRING"}, "position": {"type": "STRING"}}
-    properties = {name: {"type": "ARRAY", "items": {"type": "OBJECT", "properties": fields,
-                   "required": list(span)}} for name, fields in (("main", span), ("left", hand), ("right", hand))}
+    if include_hands:
+        hand = {**span, "object": {"type": "STRING"}, "position": {"type": "STRING"}}
+        properties = {name: {"type": "ARRAY", "items": {"type": "OBJECT", "properties": fields,
+                       "required": list(span)}} for name, fields in (("main", span), ("left", hand), ("right", hand))}
+        required = ["main", "left", "right"]
+    else:
+        properties = {"main": {"type": "ARRAY", "items": {"type": "OBJECT", "properties": span,
+                               "required": list(span)}}}
+        required = ["main"]
     if not zoom and not segment:
         properties["handBox"] = {"type": "ARRAY", "items": {"type": "NUMBER"}, "minItems": 4, "maxItems": 4}
     thinking = settings.flash_zoom_thinking if zoom else settings.flash_coarse_thinking
@@ -67,7 +83,7 @@ def request_for(window: Window, frame_count: int, labels: dict[str, str],
         "candidateCount": 1,
         "maxOutputTokens": settings.zoom_output_tokens if zoom else settings.coarse_output_tokens,
         "responseMimeType": "application/json",
-        "responseSchema": {"type": "OBJECT", "properties": properties, "required": ["main", "left", "right"]},
+        "responseSchema": {"type": "OBJECT", "properties": properties, "required": required},
         "mediaResolution": f"MEDIA_RESOLUTION_{settings.zoom_resolution if zoom else settings.coarse_resolution}",
         "thinkingConfig": {"thinkingLevel": thinking if model == settings.flash_model else "MEDIUM"},
     }
@@ -121,7 +137,9 @@ def observe(video: Path, source: str, window: Window, model: str, labels: dict[s
     clip, count = render(video, source, window, cache, bound_size=settings.mode == "segment")
     body = request_for(window, count, labels, settings, model)
     reason, result = decode_reply(gemini.call(model, body, clip, count))
-    if reason == "STOP" and not all(isinstance(result.get(name), list) for name in ("main", "left", "right")):
+    include_hands = includes_hands(settings)
+    required = ("main", "left", "right") if include_hands else ("main",)
+    if reason == "STOP" and not all(isinstance(result.get(name), list) for name in required):
         reason, result = "INVALID_JSON", {}
     crop = None
     if "handBox" in result:
@@ -131,6 +149,7 @@ def observe(video: Path, source: str, window: Window, model: str, labels: dict[s
             crop = box
         except (TypeError, ValueError):
             pass
+    hands = ({hand: spans_from(result.get(hand), window, count, labels) for hand in ("left", "right")}
+             if include_hands else {"left": [], "right": []})
     return Observation(window, model, bool(window.crop), spans_from(result.get("main"), window, count, labels),
-                       {hand: spans_from(result.get(hand), window, count, labels) for hand in ("left", "right")},
-                       crop, reason)
+                       hands, crop, reason)

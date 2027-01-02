@@ -4,7 +4,7 @@
 
 初回セットアップから画面操作までの手順は [Windows 操作マニュアル](docs/setup-and-operation-manual.html) を参照してください。
 
-1サイクルの動画を要素作業に分ける方法は [Geminiによる要素作業の区分](#geminiによる要素作業の区分) を参照してください。
+1サイクルの動画を要素作業に分ける方法は [Geminiによる要素作業の区分](#geminiによる要素作業の区分) および [社内引き継ぎ書](docs/corporate-handover.md) を参照してください。
 
 ---
 
@@ -294,6 +294,8 @@ uv run tas-ui
 
 1サイクル分の動画を渡すと、作業の切り替わりを検出し、各区間に作業名を付けます。手や物の観測にはGeminiを使います。FFmpegは音声を外し、画像を等間隔に取り出して番号を付けます。
 
+社内環境でのセットアップ、EPIC-KITCHENS-100 動画と正解 CSV の準備、各水準の実行例、これまでの検証結果と制約は [社内引き継ぎ書](docs/corporate-handover.md) にまとめています。
+
 対応するモデルと接続先では、送信するたびに公式のトークン上限から費用を予約します。上限を確認できない場合や、これまでの使用額と予約額の合計が予算に達する場合は認証前に止めます。`--plan` で映像を送らずに見積もれます。
 
 ### 準備
@@ -352,12 +354,18 @@ python -m tas_proto.elemental 'D:\videos\cycle.mp4' `
 | `TAS_SEGMENT_ARGON_FPS` | 1 fps |
 | `TAS_SEGMENT_OVERLAP_S` | 30秒（隣接する入力の重なり全体） |
 | `TAS_SEGMENT_MAX_S` | 1,800秒（重なりを含む1回の入力上限） |
+| `TAS_SEGMENT_FLASH_OUTPUT_TOKENS` | 2,048トークン（`--segment-flash-output-tokens` でも指定可） |
+| `TAS_SEGMENT_ARGON_OUTPUT_TOKENS` | 16,384トークン（`--segment-argon-output-tokens` でも指定可） |
+| `TAS_SEGMENT_ARGON_THINKING` | `MEDIUM`（`LOW` / `MEDIUM` / `HIGH`） |
+| `TAS_SEGMENT_INCLUDE_HANDS` | `true`（`false` または `--no-segment-include-hands` で主タイムラインのみ出力） |
 
-主な作業と左右の手をそれぞれ照合します。切り替わり前後の作業名が一致し、1フレーム以内に対応する切り替わりが一つずつあれば、秒への丸め誤差を考慮して同じ時刻にそろえます。観測が重なる範囲では、採用する観測が切り替わって生じた作業名の変化も確かめます。両方の観測が一致した区間は残し、作業名が食い違う区間や、どちらの観測にも裏付けがない境界の周囲は `unknown` にします。手の観測がない時間は手の記録を作りません。
+`TAS_SEGMENT_INCLUDE_HANDS=false`（または `--no-segment-include-hands`）を指定すると、左右の手のマイクロイベントを省略し、主タイムライン（`main`）のみを出力する指示と応答スキーマへ切り替わります。出力上限に達して応答が途中で切れるのを防ぐ対策として使えます。通常モード（`--mode tiered`）の出力上限も `TAS_COARSE_OUTPUT_TOKENS`（`--coarse-output-tokens`）と `TAS_ZOOM_OUTPUT_TOKENS`（`--zoom-output-tokens`）で設定できます。
+
+主な作業と左右の手をそれぞれ照合します。切り替わり前後の作業名が一致し、1フレーム以内に対応する切り替わりが一つずつあれば、秒への丸め誤差を考慮して同じ時刻にそろえます。観測が重なる範囲では、採用する観測が切り替わって生じた作業名の変化も確かめます。両方の観測が一致した区間は残し、作業名が食い違う区間や、どちらの観測にも裏付けがない境界の周囲は `unknown` にします。手の観測がない時間や左右手を省略した設定では手の記録を作りません。
 
 確認用の出力は、分割候補を記録する `flash_splits.json`、Argonの観測を記録する `argon_segments.json`、要確認箇所を記録する `segment_anomalies.json` です。要確認の理由と時刻を残し、手の記録には `hand` で左右を示します。Flashの分割時刻の近くでArgonが切り替わりを検出できなかった箇所も記録します。
 
-区間分析の `plan.json` の `reservation_usd` は、Flashが各窓に分割点を1つ返す場合まで見込んだ計画用の試算です。重なりと、出力や推論に使うトークンの想定を含みます。
+`plan.json` には計画用の使用量試算（`estimated_usd` / `estimated_jpy`）に加えて、送信前の実予約に基づく 1 件あたりの最大予約額（`max_single_reservation_usd` / `max_single_reservation_jpy`）、送信順に並べた必要枠の最大値（`required_budget_usd` / `required_budget_jpy`）、予算内に収まるかの判定（`fits_budget`）、処理地域の対応状況（`certified_for_vertex`）、送信順の内訳（`send_order`）を出します。区間分析モードでは Flash が各窓に分割点を 1 つ返す場合まで見込みます。
 
 ### 結果を読む
 

@@ -11,7 +11,8 @@ from dataclasses import asdict
 from pathlib import Path
 
 from .config import Settings, load_settings, read_labels
-from .gemini import BudgetedGemini, BudgetStop, read_prices
+from .gemini import (BudgetedGemini, BudgetStop, call_reservation_nanos, read_prices,
+                     summarize_send_order, token_charge)
 from .media import digest, duration_of, scan_windows, write_json, write_text
 from .observe import observe
 from .segment import (argon_windows, coarse_windows, integrate_segment, propose_split, reconcile,
@@ -35,29 +36,43 @@ def scans(settings, duration):
 def plan(settings, duration, labels=None):
     if settings.mode == "segment":
         return segment_plan(settings, duration, labels or {})
-    rates = read_prices(settings)
+    rates = read_prices(settings, standard_floor=True)
     sample = list(scans(settings, duration))
 
-    def estimate(model, frames, resolution, output):
+    def step(stage, model, frames, resolution, output):
         per_frame = 285 if resolution == "HIGH" else 75
-        return (float(rates[model]["input"]) * (frames * per_frame + 2500)
-                + float(rates[model]["output"]) * output) / 1_000_000
+        est_nanos = token_charge(frames * per_frame + 2500, output, rates[model])
+        reserve_nanos = call_reservation_nanos(model, output, rates[model])
+        return stage, model, output, est_nanos, reserve_nanos
 
-    coarse = sum(estimate(model, window.frame_limit, settings.coarse_resolution, settings.coarse_output_tokens)
-                 for model, window in sample)
+    steps = [step("coarse", model, window.frame_limit, settings.coarse_resolution, settings.coarse_output_tokens)
+             for model, window in sample]
     candidates = math.ceil(duration / 60 * 2.6)
     flash = candidates if settings.tier != "cheap" else math.ceil(candidates * settings.cheap_zoom_fraction)
     audits = math.ceil(duration / 10 * settings.audit_fraction)
     argon = math.ceil(candidates * settings.argon_fraction) if settings.tier != "cheap" else 0
-    cost = coarse + (flash + audits) * estimate(settings.flash_model, 100, settings.zoom_resolution,
-                                              settings.zoom_output_tokens)
+    if flash + audits:
+        flash_zoom = step("flash_checks", settings.flash_model, 100, settings.zoom_resolution,
+                          settings.zoom_output_tokens)
+        steps.extend([flash_zoom] * (flash + audits))
     if argon:
-        cost += argon * estimate(settings.argon_model, 100, settings.zoom_resolution, settings.zoom_output_tokens)
-    return {"tier": settings.tier, "duration_s": duration, "coarse_calls": len(sample),
-            "assumed_candidates_per_minute": 2.6, "assumed_flash_zoom_calls": flash + audits,
-            "assumed_argon_zoom_calls": argon, "estimated_usd": round(cost, 6),
-            "estimated_jpy": round(cost * settings.jpy_per_usd, 2),
-            "budget_usd": min(settings.budget_usd, settings.budget_jpy / settings.jpy_per_usd)}
+        argon_zoom = step("argon_checks", settings.argon_model, 100, settings.zoom_resolution,
+                          settings.zoom_output_tokens)
+        steps.extend([argon_zoom] * argon)
+    return {
+        "mode": "tiered",
+        "tier": settings.tier,
+        "duration_s": duration,
+        "coarse_calls": len(sample),
+        "assumed_candidates_per_minute": 2.6,
+        "assumed_flash_zoom_calls": flash + audits,
+        "assumed_argon_zoom_calls": argon,
+        "output_token_limits": {
+            "coarse": settings.coarse_output_tokens,
+            "zoom": settings.zoom_output_tokens,
+        },
+        **summarize_send_order(steps, settings),
+    }
 
 
 def write_csv(path, rows, fields):
@@ -111,6 +126,7 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
             anomalies = segment_anomalies(splits, argon, settings)
             combined = reconcile(argon, settings.min_confidence)
             manifest.update(flash_split_windows=len(splits), argon_segments=len(argon),
+                            segment_include_hands=settings.segment_include_hands,
                             incomplete_responses=sum(item.finish_reason not in {"STOP", "NO_ELIGIBLE_FRAME"}
                                                      for item in splits + argon))
         else:
@@ -147,10 +163,11 @@ def run(video: Path, labels: dict[str, str], output: Path, cache: Path, settings
             main, merge_anomalies = integrate_segment(combined, duration, settings)
             anomalies.extend(merge_anomalies)
             micro = []
-            for hand in ("left", "right"):
-                hand_rows, hand_anomalies = integrate_segment(combined, duration, settings, hand)
-                micro.extend(hand_rows)
-                anomalies.extend(hand_anomalies)
+            if settings.segment_include_hands:
+                for hand in ("left", "right"):
+                    hand_rows, hand_anomalies = integrate_segment(combined, duration, settings, hand)
+                    micro.extend(hand_rows)
+                    anomalies.extend(hand_anomalies)
             write_json(output / "segment_anomalies.json", anomalies)
             manifest["anomalies"] = len(anomalies)
         else:
@@ -180,12 +197,24 @@ def main() -> int:
     parser.add_argument("--config", type=Path)
     parser.add_argument("--tier", choices=("cheap", "standard", "full"))
     parser.add_argument("--mode", choices=("tiered", "segment"))
+    parser.add_argument("--segment-include-hands", action=argparse.BooleanOptionalAction, default=None,
+                        help="Include or omit left/right hand micro-events in segment mode")
+    parser.add_argument("--coarse-output-tokens", type=int, default=None)
+    parser.add_argument("--zoom-output-tokens", type=int, default=None)
+    parser.add_argument("--segment-flash-output-tokens", type=int, default=None)
+    parser.add_argument("--segment-argon-output-tokens", type=int, default=None)
     parser.add_argument("--limit-seconds", type=float)
     parser.add_argument("--plan", action="store_true", help="Estimate costs locally without sending video")
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     try:
-        settings = load_settings(args.config, args.tier, args.mode)
+        overrides = {
+            key: getattr(args, key)
+            for key in ("segment_include_hands", "coarse_output_tokens", "zoom_output_tokens",
+                        "segment_flash_output_tokens", "segment_argon_output_tokens")
+            if getattr(args, key) is not None
+        }
+        settings = load_settings(args.config, args.tier, args.mode, overrides)
         labels = read_labels(args.labels)
         duration = duration_of(args.video)
         if args.limit_seconds is not None:

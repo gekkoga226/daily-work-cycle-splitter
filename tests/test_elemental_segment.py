@@ -318,3 +318,188 @@ def test_segment_flags_hand_conflict_without_creating_events_in_gaps(integrate_s
          "hand": hand, "object": "lever", "position": ""},
     ]
     assert [(r["start_s"], r["end_s"], r["hand"], r["needs_review"]) for r in anomalies] == [(39, 42, hand, True)]
+
+
+def test_segment_omit_hands_switches_prompt_schema_and_pipeline(tmp_path, monkeypatch):
+    from tas_proto.elemental.gemini import VertexClient
+    from tas_proto.elemental.media import Window
+    from tas_proto.elemental.observe import request_for
+
+    default_settings = Settings(project="synthetic", mode="segment")
+    omit_settings = Settings(project="synthetic", mode="segment", segment_include_hands=False,
+                             segment_argon_output_tokens=8192, segment_argon_thinking="LOW")
+    window = Window(0, 60, 0, 60, 1.0)
+    default_body = request_for(window, 60, LABELS, default_settings, default_settings.argon_model)
+    omit_body = request_for(window, 60, LABELS, omit_settings, omit_settings.argon_model)
+
+    assert set(default_body["generation"]["responseSchema"]["properties"]) == {"main", "left", "right"}
+    assert default_body["generation"]["responseSchema"]["required"] == ["main", "left", "right"]
+    assert "For left and right separately" in default_body["prompt"]
+
+    assert set(omit_body["generation"]["responseSchema"]["properties"]) == {"main"}
+    assert omit_body["generation"]["responseSchema"]["required"] == ["main"]
+    assert "For left and right separately" not in omit_body["prompt"]
+    assert "omit" in omit_body["prompt"].lower() or "do not include separate left or right" in omit_body["prompt"].lower()
+    assert omit_body["generation"]["maxOutputTokens"] == 8192
+    assert VertexClient(omit_settings).verified_token_bounds(
+        omit_settings.argon_model, omit_body, tmp_path / "clip.mp4", 60,
+    ) == (1_048_576, 8192)
+
+    # In tiered mode, segment_include_hands=False must not omit hands.
+    tiered_body = request_for(Window(0, 10, 0, 10, 2.0), 20, LABELS,
+                              Settings(mode="tiered", segment_include_hands=False), Settings.flash_model)
+    assert set(tiered_body["generation"]["responseSchema"]["properties"]) >= {"main", "left", "right"}
+
+    # End-to-end run with main-only JSON response (no left/right keys in reply).
+    video = tmp_path / "input.mp4"
+    video.write_bytes(b"source")
+
+    def fake_render(_v, _s, w, cache_dir, **kw):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        clip = cache_dir / f"clip-{w.start}-{w.end}-{w.fps}.mp4"
+        clip.write_bytes(f"{w}".encode())
+        return clip, w.frame_limit
+
+    monkeypatch.setattr("tas_proto.elemental.segment.render", fake_render)
+    monkeypatch.setattr("tas_proto.elemental.observe.render", fake_render)
+
+    class MainOnlyVertex:
+        def __init__(self):
+            self.bodies = []
+
+        def prepare(self):
+            pass
+
+        def verified_token_bounds(self, model, body, clip, frames):
+            return estimate_input_tokens(frames, body), body["generation"]["maxOutputTokens"]
+
+        def generate(self, model, body, clip):
+            self.bodies.append((model, body))
+            if model == Settings.flash_model:
+                payload = {"splitFrame": 5}
+            elif len(self.bodies) == 2:
+                payload = {"main": [
+                    {"startFrame": 0, "endFrame": 40, "label": "waiting", "confidence": .95},
+                    {"startFrame": 40, "endFrame": 55, "label": "walking", "confidence": .95},
+                ]}
+            else:
+                payload = {"main": [
+                    {"startFrame": 0, "endFrame": 15, "label": "waiting", "confidence": .95},
+                    {"startFrame": 15, "endFrame": 55, "label": "walking", "confidence": .95},
+                ]}
+            return {
+                "usageMetadata": {"promptTokenCount": 1500, "candidatesTokenCount": 60, "thoughtsTokenCount": 10},
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps(payload)}]}}],
+            }
+
+    output, cache = tmp_path / "out", tmp_path / "cache"
+    cache.mkdir()
+    vertex = MainOnlyVertex()
+    run(video, LABELS, output, cache, replace(omit_settings, budget_usd=50, budget_jpy=10000), 80,
+        BudgetedGemini(cache / "requests.sqlite3", replace(omit_settings, budget_usd=50, budget_jpy=10000), vertex))
+    manifest = json.loads((output / "run.json").read_text())
+    assert manifest["status"] == "completed"
+    assert manifest["segment_include_hands"] is False
+    timeline = json.loads((output / "timeline.json").read_text())
+    assert [(r["start_s"], r["end_s"], r["label"]) for r in timeline["main"]] == [
+        (0, 40, "waiting"), (40, 80, "walking")]
+    assert timeline["micro_events"] == []
+    assert (output / "micro_events.csv").read_text().splitlines() == ["start_s,end_s,label,needs_review,hand,object,position"]
+    assert json.loads((output / "segment_anomalies.json").read_text()) == []
+
+
+def test_segment_plan_matches_send_order_vertex_reservations_and_output_limits(tmp_path, monkeypatch):
+    import sqlite3
+    from tas_proto.elemental.gemini import VertexClient
+    from tas_proto.elemental.media import Window
+    from tas_proto.elemental.observe import request_for
+
+    # Reproduce Verification A (10 min, 190 JPY/USD, 900 JPY budget, Argon max output 10,240).
+    settings = Settings(
+        project="synthetic", mode="segment", budget_jpy=900, jpy_per_usd=190, budget_usd=100,
+        segment_flash_output_tokens=2048, segment_argon_output_tokens=10240, segment_argon_thinking="LOW",
+    )
+    report = plan(settings, 600, LABELS)
+    assert "reservation_usd" not in report and "reservation_jpy" not in report
+    assert report["segment_include_hands"] is True
+    assert report["output_token_limits"] == {"flash": 2048, "argon": 10240}
+    assert report["flash_calls"] == 1 and report["max_argon_calls"] == 2
+    assert report["max_single_reservation_usd"] == pytest.approx(4.358144)
+    assert report["max_single_reservation_jpy"] == pytest.approx(828.05)
+    assert report["required_budget_usd"] > report["max_single_reservation_usd"]
+    assert report["required_budget_jpy"] > 900
+    assert report["fits_budget"] is False
+    assert [step["stage"] for step in report["send_order"]] == ["flash_splits", "argon_segments"]
+    assert report["send_order"][0]["single_reservation_usd"] == pytest.approx(1.588224)
+    assert report["send_order"][1]["single_reservation_usd"] == pytest.approx(4.358144)
+    assert report["send_order"][0]["fits_budget"] is True
+    assert report["send_order"][1]["fits_budget"] is False
+
+    # Raising budget above required_budget_jpy makes fits_budget True.
+    enough = replace(settings, budget_jpy=report["required_budget_jpy"] + 1)
+    assert plan(enough, 600, LABELS)["fits_budget"] is True
+
+    # Lowering Argon output limit updates both --plan reservation and actual VertexClient SQLite reservation identically.
+    smaller = replace(settings, segment_argon_output_tokens=4096, budget_jpy=5000, budget_usd=30)
+    smaller_report = plan(smaller, 600, LABELS)
+    expected_argon_usd = ((1_048_576 - 4096) * 4 + 4096 * 20) / 1_000_000
+    assert smaller_report["max_single_reservation_usd"] == pytest.approx(expected_argon_usd)
+
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    ledger = tmp_path / "requests.sqlite3"
+    gemini = BudgetedGemini(ledger, smaller)
+    monkeypatch.setattr(gemini.client, "prepare", lambda: None)
+    monkeypatch.setattr(gemini.client, "generate", lambda *args: {
+        "usageMetadata": {"promptTokenCount": 1500, "totalTokenCount": 1600}})
+    body = request_for(Window(0, 60, 0, 60, 1), 60, LABELS, smaller, smaller.argon_model)
+    gemini.call(smaller.argon_model, body, video, 60)
+    with sqlite3.connect(ledger) as db:
+        reserved_nanos = db.execute("SELECT reserved_nanos FROM calls").fetchone()[0]
+    assert reserved_nanos / 10**9 == pytest.approx(smaller_report["max_single_reservation_usd"])
+
+
+def test_segment_plan_cli_and_env_overrides_for_hands_and_output_limits(tmp_path, monkeypatch):
+    import sys
+    from tas_proto.elemental.__main__ import main
+
+    video = tmp_path / "dummy.mp4"
+    video.touch()
+    labels_file = tmp_path / "labels.json"
+    labels_file.write_text(json.dumps(LABELS), encoding="utf-8")
+    output = tmp_path / "plan-out"
+    monkeypatch.setattr("tas_proto.elemental.__main__.duration_of", lambda _path: 600.0)
+    monkeypatch.setenv("TAS_SEGMENT_INCLUDE_HANDS", "true")
+    monkeypatch.setattr(sys, "argv", [
+        "tas_proto.elemental", str(video), "--labels", str(labels_file), "--output", str(output),
+        "--mode", "segment", "--no-segment-include-hands",
+        "--segment-flash-output-tokens", "1024", "--segment-argon-output-tokens", "6555", "--plan",
+    ])
+    assert main() == 0
+    saved = json.loads((output / "plan.json").read_text(encoding="utf-8"))
+    assert saved["segment_include_hands"] is False
+    assert saved["output_token_limits"] == {"flash": 1024, "argon": 6555}
+    assert saved["max_single_reservation_usd"] == pytest.approx(((1_048_576 - 6555) * 4 + 6555 * 20) / 1_000_000)
+
+
+def test_segment_hand_merge_isolated_is_consistent_at_3fps():
+    from tas_proto.elemental.media import Window
+    from tas_proto.elemental.segment import merge_overlap
+
+    # At 3 fps, two spans separated by exactly 1 frame must never be treated as isolated regardless of phase.
+    lw = Window(0, 60, 0, 40, 3)
+    rw = Window(25, 80, 40, 80, 3)
+    merged_count = 0
+    for base in range(90, 120):
+        left = spans_from([
+            {"startFrame": base, "endFrame": base + 3, "label": "waiting", "confidence": .9},
+            {"startFrame": base + 4, "endFrame": base + 7, "label": "rework", "confidence": .9},
+        ], lw, lw.frame_limit, LABELS)
+        right = spans_from([
+            {"startFrame": base - 75 + 4, "endFrame": base - 75 + 8, "label": "rework", "confidence": .95},
+        ], rw, rw.frame_limit, LABELS)
+        before_end = left[1].end
+        merge_overlap(left, right, lw, rw)
+        if left[1].end != before_end:
+            merged_count += 1
+    assert merged_count == 0

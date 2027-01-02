@@ -485,3 +485,111 @@ def test_argon_fraction_uses_all_candidate_windows_and_rounds_up(count, expected
     assert argon_checks(checks + audits, [flash] * (count + len(audits)), settings) == expected
     readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
     assert "候補を含む窓の総数に既定の20%を掛け、端数を切り上げ" in readme
+
+
+@pytest.mark.parametrize(("tier", "expected_models"), [
+    ("cheap", {Settings.flash_model}),
+    ("standard", {Settings.flash_model, Settings.argon_model}),
+    ("full", {Settings.flash_model, Settings.argon_model}),
+])
+def test_all_tiered_levels_complete_end_to_end_with_mock_vertex(tmp_path, monkeypatch, tier, expected_models):
+    video = tmp_path / "input.mp4"
+    video.write_bytes(b"source")
+
+    def fake_render(_v, _s, window, cache_dir, **kw):
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        clip = cache_dir / f"clip-{window.pass_index}-{window.start}-{window.end}-{bool(window.crop)}.mp4"
+        clip.write_bytes(f"{window}".encode())
+        return clip, window.frame_limit
+
+    monkeypatch.setattr("tas_proto.elemental.observe.render", fake_render)
+
+    class TieredVertex:
+        def __init__(self):
+            self.models = []
+
+        def prepare(self):
+            pass
+
+        def verified_token_bounds(self, model, body, clip, frames):
+            return estimate_input_tokens(frames, body), body["generation"]["maxOutputTokens"]
+
+        def generate(self, model, body, clip):
+            self.models.append(model)
+            zoom = "Both panels" in body["prompt"]
+            if zoom:
+                # 10s zoom at 10 fps = 100 frames
+                spans = [{"startFrame": 0, "endFrame": 50, "label": "waiting", "confidence": .95},
+                         {"startFrame": 50, "endFrame": 100, "label": "walking", "confidence": .95}]
+            else:
+                # 20s coarse at 2 fps = 40 frames; disagree slightly on second pass so Argon zoom is selected
+                cut = 20 if len(self.models) == 1 else 21
+                spans = [{"startFrame": 0, "endFrame": cut, "label": "waiting", "confidence": .9},
+                         {"startFrame": cut, "endFrame": 40, "label": "walking", "confidence": .9}]
+            return {
+                "usageMetadata": {"promptTokenCount": 1500, "candidatesTokenCount": 80, "thoughtsTokenCount": 20},
+                "candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": json.dumps({
+                    "main": spans, "left": [], "right": [],
+                })}]}}],
+            }
+
+    settings = Settings(tier=tier, audit_fraction=0, argon_fraction=0.5, budget_usd=50, budget_jpy=10000)
+    output, cache = tmp_path / f"out-{tier}", tmp_path / f"cache-{tier}"
+    cache.mkdir()
+    vertex = TieredVertex()
+    run(video, LABELS, output, cache, settings, 20, BudgetedGemini(cache / "requests.sqlite3", settings, vertex))
+    manifest = json.loads((output / "run.json").read_text())
+    assert manifest["status"] == "completed"
+    assert manifest["tier"] == tier
+    assert set(vertex.models) == expected_models
+    timeline = json.loads((output / "timeline.json").read_text())
+    assert timeline["main"][0]["start_s"] == 0 and timeline["main"][-1]["end_s"] == 20
+    assert (output / "timeline.csv").is_file() and (output / "micro_events.csv").is_file()
+
+
+def test_tiered_plan_reports_send_order_reservations_and_location_certification():
+    from tas_proto.elemental.__main__ import plan
+
+    settings = Settings(tier="full", coarse_output_tokens=12288, zoom_output_tokens=4096,
+                        budget_jpy=900, jpy_per_usd=170, budget_usd=100)
+    report = plan(settings, 120)
+    assert report["mode"] == "tiered"
+    assert report["output_token_limits"] == {"coarse": 12288, "zoom": 4096}
+    assert report["certified_for_vertex"] is True
+    assert report["fits_budget"] is False
+    # Argon coarse single reservation: ((1_048_576 - 12_288) * 4 + 12_288 * 20) / 1e6 = 4.390912
+    assert report["max_single_reservation_usd"] == pytest.approx(4.390912)
+    assert report["required_budget_usd"] > report["max_single_reservation_usd"]
+    stages = [(item["stage"], item["model"]) for item in report["send_order"]]
+    assert stages == [
+        ("coarse", settings.flash_model),
+        ("coarse", settings.argon_model),
+        ("flash_checks", settings.flash_model),
+        ("argon_checks", settings.argon_model),
+    ]
+    regional = Settings(tier="cheap", location="asia-northeast1")
+    assert plan(regional, 60)["certified_for_vertex"] is False
+
+
+@pytest.mark.parametrize(("kwargs", "message"), [
+    ({"coarse_output_tokens": 0}, "coarse_output_tokens"),
+    ({"coarse_output_tokens": True}, "coarse_output_tokens"),
+    ({"tier": "full", "coarse_output_tokens": 32769}, "coarse_output_tokens"),
+    ({"tier": "standard", "argon_fraction": 0.2, "zoom_output_tokens": 32769}, "zoom_output_tokens"),
+    ({"tier": "cheap", "coarse_output_tokens": 65537}, "coarse_output_tokens"),
+    ({"mode": "segment", "segment_argon_output_tokens": 32769}, "segment_argon_output_tokens"),
+    ({"mode": "segment", "segment_flash_output_tokens": 65537}, "segment_flash_output_tokens"),
+    ({"mode": "segment", "segment_include_hands": "false"}, "Boolean"),
+])
+def test_output_token_and_boolean_settings_validation(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        Settings(**kwargs).validate()
+
+
+def test_vertex_prepare_reports_missing_gcloud_cli(monkeypatch):
+    def missing(*args, **kwargs):
+        raise FileNotFoundError("gcloud")
+
+    monkeypatch.setattr("tas_proto.elemental.gemini.subprocess.run", missing)
+    with pytest.raises(RuntimeError, match="gcloud CLI not found"):
+        VertexClient(Settings(project="synthetic")).prepare()

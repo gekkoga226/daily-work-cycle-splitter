@@ -49,8 +49,11 @@ class Settings:
     segment_flash_output_tokens: int = 2048
     segment_argon_output_tokens: int = 16384
     segment_argon_thinking: str = "MEDIUM"
+    segment_include_hands: bool = True
 
     def validate(self) -> None:
+        if not isinstance(self.second_observation, bool) or not isinstance(self.segment_include_hands, bool):
+            raise ValueError("Boolean settings must be true or false")
         if self.mode not in {"tiered", "segment"}:
             raise ValueError("Use mode tiered or segment")
         if self.mode == "segment":
@@ -58,12 +61,15 @@ class Settings:
                 raise ValueError("Segment mode uses Argon and requires Vertex AI global")
             if not all(0.01 <= fps <= 24 for fps in (self.segment_flash_fps, self.segment_argon_fps)):
                 raise ValueError("Segment frame rates must be between 0.01 and 24")
-            if not (1 <= self.segment_max_s <= 1800 and self.segment_max_s % 1 == 0
+            if not (type(self.segment_max_s) is int and 1 <= self.segment_max_s <= 1800
                     and 0 <= self.segment_overlap_s < self.segment_max_s / 2):
                 raise ValueError("Use a segment_max_s of 1–1800 and segment_overlap_s below half the maximum")
-            if not all(1 <= limit <= 32768 for limit in (
-                    self.segment_flash_output_tokens, self.segment_argon_output_tokens)):
-                raise ValueError("Segment output token limits must be between 1 and 32768")
+            if not (type(self.segment_flash_output_tokens) is int
+                    and 1 <= self.segment_flash_output_tokens <= 65536):
+                raise ValueError("segment_flash_output_tokens must be between 1 and 65536")
+            if not (type(self.segment_argon_output_tokens) is int
+                    and 1 <= self.segment_argon_output_tokens <= 32768):
+                raise ValueError("segment_argon_output_tokens must be between 1 and 32768")
             if self.segment_argon_thinking not in {"LOW", "MEDIUM", "HIGH"}:
                 raise ValueError("Use LOW, MEDIUM or HIGH for segment_argon_thinking")
         if self.tier not in {"cheap", "standard", "full"} or self.fps not in {2, 4}:
@@ -92,9 +98,12 @@ class Settings:
         for value in (self.coarse_resolution, self.zoom_resolution):
             if value not in {"LOW", "MEDIUM", "HIGH"}:
                 raise ValueError("Use LOW, MEDIUM or HIGH media resolution")
-        for value in (self.coarse_output_tokens, self.zoom_output_tokens):
-            if not 1 <= value <= 32768:
-                raise ValueError("Output token limits must be between 1 and 32768")
+        coarse_limit = 32768 if self.tier == "full" else 65536
+        zoom_limit = 32768 if self.tier in {"standard", "full"} and self.argon_fraction > 0 else 65536
+        if not (type(self.coarse_output_tokens) is int and 1 <= self.coarse_output_tokens <= coarse_limit):
+            raise ValueError(f"coarse_output_tokens must be between 1 and {coarse_limit}")
+        if not (type(self.zoom_output_tokens) is int and 1 <= self.zoom_output_tokens <= zoom_limit):
+            raise ValueError(f"zoom_output_tokens must be between 1 and {zoom_limit}")
         for value in (self.flash_coarse_thinking, self.flash_zoom_thinking):
             if value not in {"LOW", "MEDIUM", "HIGH"}:
                 raise ValueError("Use LOW, MEDIUM or HIGH Flash thinking")
@@ -119,7 +128,8 @@ def validate_crop(crop):
         raise ValueError("Crop must fit within the frame and span at least 5% of each side")
 
 
-def load_settings(path: Path | None, tier: str | None, mode: str | None = None) -> Settings:
+def load_settings(path: Path | None, tier: str | None, mode: str | None = None,
+                  overrides: dict | None = None) -> Settings:
     values = tomllib.loads(path.read_text(encoding="utf-8")) if path else {}
     defaults = Settings()
     for field in fields(defaults):
@@ -140,6 +150,8 @@ def load_settings(path: Path | None, tier: str | None, mode: str | None = None) 
         values["tier"] = tier
     if mode:
         values["mode"] = mode
+    if overrides:
+        values.update({key: value for key, value in overrides.items() if value is not None})
     settings = replace(defaults, **values)
     settings.validate()
     return settings

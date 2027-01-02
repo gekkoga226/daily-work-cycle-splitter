@@ -8,7 +8,8 @@ from operator import itemgetter
 from pathlib import Path
 
 from .config import Settings
-from .gemini import NANOS, estimate_input_tokens, read_prices, token_charge
+from .gemini import (call_reservation_nanos, estimate_input_tokens, read_prices,
+                     summarize_send_order, token_charge)
 from .media import Window, render
 from .observe import Observation, Span, decode_reply, request_for
 from .timeline import integrate
@@ -95,32 +96,51 @@ def propose_split(video: Path, source: str, window: Window, settings: Settings, 
 
 
 def segment_plan(settings: Settings, duration: float, labels: dict[str, str]) -> dict:
-    rates = read_prices(settings)
-    flash_usd_nanos = argon_usd_nanos = flash_calls = argon_calls = 0
+    rates = read_prices(settings, standard_floor=True)
+    flash_reserve = call_reservation_nanos(
+        settings.flash_model, settings.segment_flash_output_tokens, rates[settings.flash_model],
+    )
+    argon_reserve = call_reservation_nanos(
+        settings.argon_model, settings.segment_argon_output_tokens, rates[settings.argon_model],
+    )
+    flash_steps: list[tuple[str, str, int, int, int]] = []
+    argon_steps: list[tuple[str, str, int, int, int]] = []
     for coarse in coarse_windows(settings, duration):
         first, last = split_frame_range(coarse, coarse.frame_limit, settings.segment_overlap_s)
         may_split = first <= last
         if may_split:
             body = split_request(coarse, coarse.frame_limit, settings)
-            flash_calls += 1
-            flash_usd_nanos += token_charge(estimate_input_tokens(coarse.frame_limit, body),
-                                            settings.segment_flash_output_tokens, rates[settings.flash_model])
+            flash_est = token_charge(estimate_input_tokens(coarse.frame_limit, body),
+                                     settings.segment_flash_output_tokens, rates[settings.flash_model])
+            flash_steps.append(("flash_splits", settings.flash_model, settings.segment_flash_output_tokens,
+                                flash_est, flash_reserve))
         whole = argon_window(coarse.start, coarse.end, duration, settings)
         # Splitting adds at most one overlap and one extra frame due to rounding.
         frames = whole.frame_limit
-        count = 2 if may_split else 1
         if may_split:
             frames += math.ceil(settings.segment_overlap_s * whole.fps) + 1
-        body = request_for(whole, frames, labels, settings, settings.argon_model)
-        text_tokens = estimate_input_tokens(0, body)
-        argon_calls += count
-        argon_usd_nanos += token_charge(estimate_input_tokens(frames, body) + (count - 1) * text_tokens,
-                                        settings.segment_argon_output_tokens * count, rates[settings.argon_model])
-    upper_usd = (flash_usd_nanos + argon_usd_nanos) / NANOS
-    return {"mode": "segment", "duration_s": duration, "flash_calls": flash_calls,
-            "max_argon_calls": argon_calls, "reservation_usd": upper_usd,
-            "reservation_jpy": round(upper_usd * settings.jpy_per_usd, 2),
-            "budget_usd": min(settings.budget_usd, settings.budget_jpy / settings.jpy_per_usd)}
+            first_half = math.ceil(frames / 2)
+            call_frames = (first_half, frames - first_half)
+        else:
+            call_frames = (frames,)
+        for count in call_frames:
+            body = request_for(whole, count, labels, settings, settings.argon_model)
+            argon_est = token_charge(estimate_input_tokens(count, body),
+                                     settings.segment_argon_output_tokens, rates[settings.argon_model])
+            argon_steps.append(("argon_segments", settings.argon_model, settings.segment_argon_output_tokens,
+                                argon_est, argon_reserve))
+    return {
+        "mode": "segment",
+        "duration_s": duration,
+        "flash_calls": len(flash_steps),
+        "max_argon_calls": len(argon_steps),
+        "segment_include_hands": settings.segment_include_hands,
+        "output_token_limits": {
+            "flash": settings.segment_flash_output_tokens,
+            "argon": settings.segment_argon_output_tokens,
+        },
+        **summarize_send_order(flash_steps + argon_steps, settings),
+    }
 
 
 def merge_pair(left: Span, right: Span, left_window: Window, right_window: Window) -> Span | None:
@@ -145,7 +165,7 @@ def merge_overlap(left: list[Span], right: list[Span], lw: Window, rw: Window) -
 
     def isolated(spans, index, window):
         span = spans[index]
-        frame = 1 / window.fps
+        frame = 1 / window.fps + TIMESTAMP_TOLERANCE_S
         return ((index == 0 or spans[index - 1].end < span.start - frame)
                 and (index + 1 == len(spans) or spans[index + 1].start > span.end + frame))
 
