@@ -353,7 +353,7 @@ python -m tas_proto.elemental 'D:\videos\cycle.mp4' `
 | `TAS_SEGMENT_OVERLAP_S` | 30秒（隣接する入力の重なり全体） |
 | `TAS_SEGMENT_MAX_S` | 1,800秒（重なりを含む1回の入力上限） |
 
-主な作業と左右の手をそれぞれ照合します。切り替わり前後の作業名が一致し、1フレーム以内に対応する切り替わりが一つずつあれば、同じ時刻にそろえます。両方の観測が一致した区間は残し、作業名が食い違う区間や、担当の切り替えで生じた裏付けのない境界の周囲は `unknown` にします。手の観測がない時間は手の記録を作りません。
+主な作業と左右の手をそれぞれ照合します。切り替わり前後の作業名が一致し、1フレーム以内に対応する切り替わりが一つずつあれば、秒への丸め誤差を考慮して同じ時刻にそろえます。観測が重なる範囲では、採用する観測が切り替わって生じた作業名の変化も確かめます。両方の観測が一致した区間は残し、作業名が食い違う区間や、どちらの観測にも裏付けがない境界の周囲は `unknown` にします。手の観測がない時間は手の記録を作りません。
 
 確認用の出力は、分割候補を記録する `flash_splits.json`、Argonの観測を記録する `argon_segments.json`、要確認箇所を記録する `segment_anomalies.json` です。要確認の理由と時刻を残し、手の記録には `hand` で左右を示します。Flashの分割時刻の近くでArgonが切り替わりを検出できなかった箇所も記録します。
 
@@ -376,7 +376,11 @@ python -m tas_proto.elemental.evaluate --truth 'D:\data\truth.csv' `
 
 ### 費用の上限と80分の目安
 
-トークンはモデルの使用量を数える単位です。`--plan` は1フレームあたり1,120トークンを仮定して試算します。送信前の予約では、映像、各画像の時刻情報、指示文、応答形式などを含む入力全体に対して、両モデルの上限1,048,576トークンを使います。出力は推論を含み、要求で指定した `maxOutputTokens` で予約します。Argonの入力と出力は同じ上限を共有します。予約では入力に上限全体を見込むため、短い映像でも一時的に大きな予算枠が必要です。 [Flashの上限](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)・[Argonの上限](https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon)・[出力の設定](https://docs.cloud.google.com/gemini/platform/models/capabilities/content-generation-parameters)
+トークンはモデルの使用量を数える単位です。区間分析（`--mode segment`）の `--plan` は、1フレームあたり1,120トークンを仮定して試算します。通常モード（`--mode tiered`）の試算は高解像度で285、それ以外で75トークンを使います。
+
+送信前に確保する予算枠を予約と呼びます。Flashでは入力上限の1,048,576トークンと、推論を含む出力上限 `maxOutputTokens` を別々に見込みます。Argonでは入出力の合計が1,048,576トークン以内で、出力が `maxOutputTokens` 以内のときの最大額を予約します。標準単価では出力の方が高いため、指定した出力の上限を合計から引いた分を入力として見込みます。 [Flashの上限](https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash)・[Argonの上限](https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon)・[出力の設定](https://docs.cloud.google.com/gemini/platform/models/capabilities/content-generation-parameters)
+
+送信対象は設定で有効なモデルに限ります。認証前に、指示文、動画のフレームレート、回答数、出力上限、解像度、推論レベル、応答形式を検査します。構造化回答ではこのコマンドで使う応答スキーマの項目を受け付けます。Flashの `us` と `eu` には公式の複数リージョン用接続先を使います。 [接続先一覧](https://docs.cloud.google.com/gemini/platform/resources/locations#multi-region-endpoints)
 
 `TAS_BUDGET_JPY` を `TAS_JPY_PER_USD` で米ドルに換算し、`TAS_BUDGET_USD` と比べて低い方を適用します。既定はそれぞれ1,000円、1ドル165円、6.50ドルです。送信時に単価表を指定した場合は、同梱のStandard PayGo単価と比べて高い方を使います。使用量が欠けている場合や、回答本文があるのに出力がゼロの場合は、費用記録に予約額を残します。同じ費用記録では再送と新規送信を止めます。同じ予算の記録には共通の `--cache-dir` を使います。ログに出る金額は使用量と単価表に基づく推定額です。請求額は為替、税、割引などでも変わります。 [Vertex AIの料金表](https://cloud.google.com/model-garden/pricing)
 

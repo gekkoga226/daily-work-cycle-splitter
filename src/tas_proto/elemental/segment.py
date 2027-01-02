@@ -14,6 +14,11 @@ from .observe import Observation, Span, decode_reply, request_for
 from .timeline import integrate
 
 
+# Observation timestamps are rounded to six decimal places. Two rounded
+# endpoints can differ by one extra microsecond, plus floating-point error.
+TIMESTAMP_TOLERANCE_S = 1e-6 + 1e-9
+
+
 @dataclass(frozen=True)
 class Split:
     window: Window
@@ -123,7 +128,7 @@ def merge_pair(left: Span, right: Span, left_window: Window, right_window: Windo
         return None
     if any(a and b and a != b for a, b in ((left.object, right.object), (left.position, right.position))):
         return None
-    tolerance = 1 / left_window.fps
+    tolerance = 1 / left_window.fps + TIMESTAMP_TOLERANCE_S
     starts_late = right.start == right_window.start and left.start <= right.start
     ends_early = left.end == left_window.end and right.end >= left.end
     if ((not starts_late and abs(left.start - right.start) > tolerance)
@@ -184,7 +189,7 @@ def reconcile_transitions(left: list[Span], right: list[Span], lw: Window, rw: W
         return
     first = transitions_in_overlap(left, start, end, threshold)
     second = transitions_in_overlap(right, start, end, threshold)
-    tolerance = max(1 / lw.fps, 1 / rw.fps) + 1e-9
+    tolerance = max(1 / lw.fps, 1 / rw.fps) + TIMESTAMP_TOLERANCE_S
 
     def nearby(transitions, time):
         lo = bisect_left(transitions, time - tolerance, key=itemgetter(1))
@@ -249,7 +254,8 @@ def integrate_segment(observations: list[Observation], duration: float, settings
     rows = integrate(observations, duration, threshold, hand, resolve_interval=resolve_interval)
     anomalies = [{"reason": "argon_transition_disagreement", "start_s": start, "end_s": end, "needs_review": True}
                  for start, end in disagreements]
-    unsupported = list(unsupported_handoffs(rows, observations, agreement, threshold, hand))
+    argon = [item for item in observations if item.model == settings.argon_model]
+    unsupported = list(unsupported_handoffs(rows, argon, agreement, threshold, hand))
     anomalies.extend({"reason": "unsupported_merged_transition", "start_s": start, "end_s": end,
                       "time_s": time, "needs_review": True} for start, time, end in unsupported)
     if hand:
@@ -259,23 +265,38 @@ def integrate_segment(observations: list[Observation], duration: float, settings
 
 
 def unsupported_handoffs(rows, observations, agreement, threshold, hand):
-    handoffs = {}
-    for left, right in zip(observations, observations[1:]):
-        lw, rw = left.window, right.window
-        if lw.core_end == rw.core_start:
-            time = lw.core_end
-            handoffs[time] = (min(rw.start, time - 1 / lw.fps), max(lw.end, time + 1 / rw.fps))
-
+    changes = [(before, after) for before, after in zip(rows, rows[1:])
+               if before["end_s"] == after["start_s"] and before["label"] != after["label"]
+               and "unknown" not in (before["label"], after["label"])]
     observed = set()
     for item in observations:
         spans = item.hands[hand] if hand else item.main
         observed.update((a.end, a.label, b.label) for a, b in zip(spans, spans[1:])
-                        if a.end in handoffs and visible_transition(a, b, threshold))
-    for before, after in zip(rows, rows[1:]):
+                        if visible_transition(a, b, threshold))
+
+    handoffs = {}
+    for left, right in zip(observations, observations[1:]):
+        lw, rw = left.window, right.window
+        if lw.core_end != rw.core_start:
+            continue
+        # The selected view can switch anywhere in the overlap if one view
+        # lacks usable evidence, even when the planned cut is elsewhere.
+        cut = lw.core_end
+        first = bisect_left(changes, rw.start, key=lambda pair: pair[0]["end_s"])
+        last = bisect_right(changes, lw.end, key=lambda pair: pair[0]["end_s"])
+        for before, after in changes[first:last]:
+            time = before["end_s"]
+            if (time, before["label"], after["label"]) in observed:
+                continue
+            lo, hi = rw.start, lw.end
+            if time == cut:
+                lo, hi = min(lo, cut - 1 / lw.fps), max(hi, cut + 1 / rw.fps)
+            prior_lo, prior_hi = handoffs.get(time, (lo, hi))
+            handoffs[time] = min(lo, prior_lo), max(hi, prior_hi)
+
+    for before, after in changes:
         time = before["end_s"]
-        a, b = before["label"], after["label"]
-        if (time not in handoffs or time != after["start_s"] or a == b or "unknown" in (a, b)
-                or (time, a, b) in observed):
+        if time not in handoffs:
             continue
         lo, hi = handoffs[time]
         # Agreement on either side of a handoff remains usable even when the
@@ -338,7 +359,7 @@ def segment_anomalies(splits: list[Split], observations: list[Observation], sett
     transitions = sorted((a.end + b.start) / 2 for item in observations for a, b in zip(item.main, item.main[1:])
                          if a.label != b.label and "unknown" not in (a.label, b.label)
                          and min(a.confidence, b.confidence) >= settings.min_confidence
-                         and abs(a.end - b.start) <= 1 / item.window.fps)
+                         and abs(a.end - b.start) <= 1 / item.window.fps + TIMESTAMP_TOLERANCE_S)
     radius = max(settings.segment_overlap_s / 2, 1 / settings.segment_flash_fps, 1 / settings.segment_argon_fps)
     for split in splits:
         if split.time_s is not None and not any(abs(time - split.time_s) <= radius for time in transitions):

@@ -3,6 +3,7 @@ import shutil
 import sqlite3
 import subprocess
 from dataclasses import replace
+from io import BytesIO
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from tas_proto.elemental.config import Settings
 from tas_proto.elemental.evaluate import match_boundaries, score
 from tas_proto.elemental.gemini import BudgetedGemini, BudgetStop, VertexClient, estimate_input_tokens
 from tas_proto.elemental.media import Window, digest, key_for, render
-from tas_proto.elemental.observe import Observation, Span
+from tas_proto.elemental.observe import Observation, Span, request_for
 from tas_proto.elemental.timeline import Candidate, Check, argon_checks, extract_candidates, integrate, plan_checks
 
 
@@ -217,7 +218,7 @@ def test_missing_provider_bound_stops_before_authentication(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize(("model", "reserved"), [
-    (Settings.flash_model, 1_574_364_000), (Settings.argon_model, 4_198_304_000),
+    (Settings.flash_model, 1_574_364_000), (Settings.argon_model, 4_197_504_000),
 ])
 def test_vertex_request_reserves_model_bound_before_mock_generation(tmp_path, monkeypatch, model, reserved):
     ledger = tmp_path / "requests.sqlite3"
@@ -254,6 +255,128 @@ def test_vertex_does_not_certify_unsupported_requests(tmp_path, model, location,
     body = {"video": {"videoMetadata": {"fps": 1}, **video_part}, "prompt": "synthetic",
             "generation": {"candidateCount": 1, "maxOutputTokens": 200, **generation}}
     assert client.verified_token_bounds(model, body, tmp_path / "clip.mp4", 1) is None
+
+
+def test_vertex_budget_rejects_unselected_argon_even_with_external_rate(tmp_path, monkeypatch):
+    prices = tmp_path / "prices.toml"
+    prices.write_text('\n'.join(f'[global."{model}"]\ninput = 0.01\noutput = 0.01'
+                                for model in (Settings.flash_model, Settings.argon_model)), encoding="utf-8")
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    auth, sent = [], []
+    monkeypatch.setattr(VertexClient, "prepare", lambda *args: auth.append(True))
+    monkeypatch.setattr(VertexClient, "generate", lambda *args: sent.append(True) or {
+        "usageMetadata": {"promptTokenCount": 1500, "totalTokenCount": 1600}})
+    settings = Settings(project="synthetic", tier="cheap", pricing_file=str(prices), budget_usd=.02)
+    ledger = tmp_path / "requests.sqlite3"
+    gemini = BudgetedGemini(ledger, settings)
+    for prompt in ("first", "second"):
+        body = {"video": {"videoMetadata": {"fps": 1}}, "prompt": prompt,
+                "generation": {"candidateCount": 1, "maxOutputTokens": 200}}
+        with pytest.raises(BudgetStop, match="not enabled"):
+            gemini.call(settings.argon_model, body, video, 1)
+    assert not auth and not sent
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT COUNT(*) FROM calls").fetchone() == (0,)
+
+
+@pytest.mark.parametrize(("location", "host"), [
+    ("global", "aiplatform.googleapis.com"), ("us", "aiplatform.us.rep.googleapis.com"),
+    ("eu", "aiplatform.eu.rep.googleapis.com"),
+])
+def test_vertex_flash_posts_to_documented_endpoint(tmp_path, monkeypatch, location, host):
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    settings = Settings(project="synthetic", tier="cheap", location=location)
+    gemini = BudgetedGemini(tmp_path / "requests.sqlite3", settings)
+    urls = []
+
+    def mock_open(request, timeout):
+        urls.append(request.full_url)
+        return BytesIO(b'{"usageMetadata":{"promptTokenCount":1500,"totalTokenCount":1600}}')
+
+    monkeypatch.setattr(gemini.client, "prepare", lambda: None)
+    monkeypatch.setattr(gemini.client._opener, "open", mock_open)
+    body = request_for(Window(0, 10, 0, 10, 2), 20, LABELS, settings, settings.flash_model)
+    gemini.call(settings.flash_model, body, video, 1)
+    assert urls == [f"https://{host}/v1beta1/projects/synthetic/locations/{location}"
+                    f"/publishers/google/models/{settings.flash_model}:generateContent"]
+
+
+@pytest.mark.parametrize("override", [
+    {"video": {"videoMetadata": {"fps": 0}}},
+    {"video": {"videoMetadata": {"fps": True}}},
+    {"video": {"videoMetadata": {"fps": float("nan")}}},
+    {"prompt": None}, {"prompt": "  "}, {"tools": []},
+    {"generation": {"thinkingConfig": {"thinkingLevel": "LOW", "unknown": 1}}},
+    {"generation": {"thinkingConfig": {"thinkingLevel": "MINIMAL"}}},
+    {"generation": {"mediaResolution": ["HIGH"]}},
+    {"generation": {"responseMimeType": "application/json", "responseSchema": {
+        "type": "OBJECT", "properties": {"result": {"type": "NUMBER", "unknown": 1}}}}},
+])
+def test_vertex_rejects_malformed_request_before_authentication(tmp_path, monkeypatch, override):
+    def unexpected(*args):
+        pytest.fail("Reached authentication or generation for an unsupported request")
+
+    monkeypatch.setattr(VertexClient, "prepare", unexpected)
+    monkeypatch.setattr(VertexClient, "generate", unexpected)
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    settings = Settings(project="synthetic", mode="segment")
+    body = {"video": {"videoMetadata": {"fps": 1}}, "prompt": "synthetic", **override,
+            "generation": {"candidateCount": 1, "maxOutputTokens": 200, **override.get("generation", {})}}
+    gemini = BudgetedGemini(tmp_path / "requests.sqlite3", settings)
+    with pytest.raises(BudgetStop, match="verified"):
+        gemini.call(settings.argon_model, body, video, 1)
+
+
+@pytest.mark.parametrize(("budget_jpy", "sends"), [(800, False), (828.04736, False), (829, True)])
+def test_argon_budget_uses_shared_context_at_verification_a_limit(tmp_path, monkeypatch, budget_jpy, sends):
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    ledger = tmp_path / "requests.sqlite3"
+    settings = Settings(project="synthetic", mode="segment", budget_jpy=budget_jpy, jpy_per_usd=190,
+                        segment_argon_output_tokens=10240, segment_argon_thinking="LOW")
+    gemini = BudgetedGemini(ledger, settings)
+    auth = []
+
+    def mock_generate(*args):
+        with sqlite3.connect(ledger) as db:
+            assert db.execute("SELECT reserved_nanos, actual_nanos FROM calls").fetchone() == (4_358_144_000, None)
+        return {"usageMetadata": {"promptTokenCount": 1500, "totalTokenCount": 1600}}
+
+    monkeypatch.setattr(gemini.client, "prepare", lambda: auth.append(True))
+    monkeypatch.setattr(gemini.client, "generate", mock_generate)
+    body = request_for(Window(0, 600, 0, 600, 1), 600, LABELS, settings, settings.argon_model)
+    if sends:
+        gemini.call(settings.argon_model, body, video, 1)
+    else:
+        with pytest.raises(BudgetStop, match="shared budget"):
+            gemini.call(settings.argon_model, body, video, 1)
+    assert auth == ([True] if sends else [])
+
+
+@pytest.mark.parametrize(("input_rate", "output_rate", "reserved"), [
+    ("0.01", "0.01", 4_197_504_000), ("5", "30", 5_247_880_000), ("30", "20", 31_457_280_000),
+])
+def test_argon_reservation_obeys_price_floor_and_custom_rates(tmp_path, monkeypatch, input_rate, output_rate, reserved):
+    video = tmp_path / "clip.mp4"
+    video.touch()
+    prices = tmp_path / "prices.toml"
+    prices.write_text(f'[global."{Settings.flash_model}"]\ninput = 1.5\noutput = 7.5\n'
+                      f'[global."{Settings.argon_model}"]\ninput = {input_rate}\noutput = {output_rate}\n',
+                      encoding="utf-8")
+    ledger = tmp_path / "requests.sqlite3"
+    settings = Settings(project="synthetic", mode="segment", budget_usd=40, budget_jpy=8000, pricing_file=str(prices))
+    gemini = BudgetedGemini(ledger, settings)
+    monkeypatch.setattr(gemini.client, "prepare", lambda: None)
+    monkeypatch.setattr(gemini.client, "generate", lambda *args: {
+        "usageMetadata": {"promptTokenCount": 1500, "totalTokenCount": 1600}})
+    body = {"video": {"videoMetadata": {"fps": 1}}, "prompt": "synthetic",
+            "generation": {"candidateCount": 1, "maxOutputTokens": 200}}
+    gemini.call(settings.argon_model, body, video, 1)
+    with sqlite3.connect(ledger) as db:
+        assert db.execute("SELECT reserved_nanos FROM calls").fetchone() == (reserved,)
 
 
 @pytest.mark.parametrize(("ledger_version", "usage"), [

@@ -21,12 +21,16 @@ from .media import MAX_INLINE_BYTES, digest, key_for
 
 LOG = logging.getLogger(__name__)
 NANOS = 10**9
-# These context limits include all input modalities and request overhead.
+# Flash has a separate input limit. Argon shares the same number of tokens
+# between input and output (including reasoning) in a single request.
 # https://docs.cloud.google.com/gemini/platform/models/gemini/3-8-flash
 # https://docs.cloud.google.com/gemini/platform/models/gemini/4-argon
 MODEL_INPUT_LIMIT = 1_048_576
 OUTPUT_LIMITS = {"gemini-3.8-flash": 65_536, "gemini-4-argon": 32_768}
 STANDARD_LOCATIONS = {"gemini-3.8-flash": {"global", "us", "eu"}, "gemini-4-argon": {"global"}}
+# https://docs.cloud.google.com/gemini/platform/resources/locations#multi-region-endpoints
+ENDPOINT_HOSTS = {"global": "aiplatform.googleapis.com", "us": "aiplatform.us.rep.googleapis.com",
+                  "eu": "aiplatform.eu.rep.googleapis.com"}
 CERTIFIED_GENERATION_FIELDS = {"candidateCount", "maxOutputTokens", "mediaResolution", "thinkingConfig",
                                "responseMimeType", "responseSchema"}
 
@@ -40,13 +44,39 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def supported_response_schema(schema) -> bool:
+    # Restrict structured output to the schema subset our requests use.
+    if not isinstance(schema, dict):
+        return False
+    kind = schema.get("type")
+    if kind == "OBJECT":
+        properties = schema.get("properties")
+        required = schema.get("required", [])
+        return (schema.keys() <= {"type", "properties", "required"} and isinstance(properties, dict)
+                and bool(properties) and isinstance(required, list)
+                and all(isinstance(name, str) and name in properties for name in required)
+                and all(isinstance(name, str) and name and supported_response_schema(child)
+                        for name, child in properties.items()))
+    if kind == "ARRAY":
+        minimum, maximum = schema.get("minItems", 0), schema.get("maxItems")
+        return (schema.keys() <= {"type", "items", "minItems", "maxItems"}
+                and type(minimum) is int and minimum >= 0
+                and ("maxItems" not in schema or type(maximum) is int and maximum >= minimum)
+                and supported_response_schema(schema.get("items")))
+    if kind == "STRING" and "enum" in schema:
+        choices = schema["enum"]
+        return (schema.keys() == {"type", "enum"} and isinstance(choices, list) and bool(choices)
+                and all(isinstance(choice, str) for choice in choices))
+    return kind in ("INTEGER", "NUMBER", "STRING") and schema.keys() == {"type"}
+
+
 class VertexClient:
     def __init__(self, settings: Settings):
         if not settings.project:
             raise ValueError("Set TAS_PROJECT to your Vertex AI project ID")
         location = settings.location
         self.location = location
-        host = "aiplatform.googleapis.com" if location == "global" else f"{location}-aiplatform.googleapis.com"
+        host = ENDPOINT_HOSTS.get(location, f"{location}-aiplatform.googleapis.com")
         self.endpoint = (f"https://{host}/v1beta1/projects/{settings.project}/locations/"
                          f"{location}/publishers/google/models/")
         self.auth = settings.auth
@@ -58,11 +88,19 @@ class VertexClient:
         # Only certify the single, foreground, static request built by generate.
         if self.location not in STANDARD_LOCATIONS.get(model, ()):
             return None
+        if not isinstance(body, dict) or body.keys() != {"prompt", "video", "generation"}:
+            return None
+        prompt = body["prompt"]
+        if not isinstance(prompt, str) or not prompt.strip() or type(frame_count) is not int or frame_count < 1:
+            return None
         video_part = body.get("video")
         if not isinstance(video_part, dict) or video_part.keys() != {"videoMetadata"}:
             return None
         metadata = video_part["videoMetadata"]
         if not isinstance(metadata, dict) or metadata.keys() != {"fps"}:
+            return None
+        fps = metadata["fps"]
+        if type(fps) not in (int, float) or not 0.01 <= fps <= 24:
             return None
         config = body.get("generation")
         if not isinstance(config, dict) or config.keys() - CERTIFIED_GENERATION_FIELDS:
@@ -71,8 +109,18 @@ class VertexClient:
         if (type(candidates) is not int or candidates != 1 or type(output) is not int
                 or not 0 < output <= OUTPUT_LIMITS[model]):
             return None
-        # Argon shares its context with output. Keeping the full context as
-        # the input bound is safe even when the response ends early.
+        if "mediaResolution" in config and config["mediaResolution"] not in (
+                "MEDIA_RESOLUTION_LOW", "MEDIA_RESOLUTION_MEDIUM", "MEDIA_RESOLUTION_HIGH"):
+            return None
+        if "thinkingConfig" in config:
+            thinking = config["thinkingConfig"]
+            if (not isinstance(thinking, dict) or thinking.keys() != {"thinkingLevel"}
+                    or thinking["thinkingLevel"] not in ("LOW", "MEDIUM", "HIGH")):
+                return None
+        mime = config.get("responseMimeType", "text/plain")
+        if mime not in ("text/plain", "application/json") or ("responseSchema" in config and (
+                mime != "application/json" or not supported_response_schema(config["responseSchema"]))):
+            return None
         return MODEL_INPUT_LIMIT, output
 
     def prepare(self) -> None:
@@ -122,6 +170,15 @@ def token_charge(input_tokens: int, output_tokens: int, rate: dict) -> int:
     return int((dollars * (NANOS // 10**6)).to_integral_value(rounding=ROUND_CEILING))
 
 
+def vertex_reservation(model: str, input_limit: int, output_limit: int, rate: dict) -> int:
+    if model == Settings.argon_model:
+        # Cost is linear in the output count at full context. Check both ends
+        # so an override with a higher input price also reserves enough.
+        return max(token_charge(input_limit, 0, rate),
+                   token_charge(input_limit - output_limit, output_limit, rate))
+    return token_charge(input_limit, output_limit, rate)
+
+
 def load_rates(file: Path, location: str) -> dict:
     prices = tomllib.loads(file.read_text(encoding="utf-8"), parse_float=Decimal)
     return prices["global" if location == "global" else "regional"]
@@ -142,7 +199,9 @@ def read_prices(settings: Settings, *, standard_floor: bool = False) -> dict:
             if not value.is_finite() or value <= 0:
                 raise ValueError(f"Missing positive {field} price for {model}")
             rates[model][field] = max(value, minimum.get(model, {}).get(field, 0))
-    return rates
+    # An external table may include additional models, but only the selected
+    # models have had their rates validated and the standard floor applied.
+    return {model: rates[model] for model in models}
 
 
 def estimate_input_tokens(frame_count: int, body: dict) -> int:
@@ -219,6 +278,8 @@ class BudgetedGemini:
             return self._call(model, body, video, frame_count)
 
     def _call(self, model: str, body: dict, video: Path, frame_count: int) -> dict:
+        if model not in self.rates:
+            raise BudgetStop(f"Model {model} is not enabled for this run; call skipped.")
         request_id = key_for([self.scope, model, body, digest(video)])
         rate = self.rates[model]
         with closing(sqlite3.connect(self.path, timeout=30)) as db:
@@ -242,14 +303,15 @@ class BudgetedGemini:
                         or any(type(value) is not int or value <= 0 for value in bounds)):
                     raise BudgetStop("No verified input and output token bounds for this request; call skipped.")
                 input_limit, output_limit = bounds
-                reserve = token_charge(input_limit, output_limit, rate)
+                reserve = (vertex_reservation(model, input_limit, output_limit, rate)
+                           if isinstance(self.client, VertexClient) else token_charge(input_limit, output_limit, rate))
                 total = db.execute("SELECT COALESCE(SUM(COALESCE(actual_nanos, reserved_nanos)), 0) FROM calls").fetchone()[0]
                 if total + reserve >= self.limit:
                     raise BudgetStop(f"USD {(total + reserve) / NANOS:.6f} would reach the shared budget; call skipped")
                 self.client.prepare()
                 db.execute("INSERT INTO calls (request_id, model, reserved_nanos) VALUES (?, ?, ?)",
                            (request_id, model, reserve))
-            LOG.info("%s %s reserved $%.6f for up to %d input and %d output tokens",
+            LOG.info("%s %s reserved $%.6f (input limit %d, output limit %d)",
                      model, request_id[:12], reserve / NANOS, input_limit, output_limit)
 
             response = self.client.generate(model, body, video)

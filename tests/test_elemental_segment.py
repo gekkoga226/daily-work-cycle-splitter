@@ -2,13 +2,14 @@ import json
 import shutil
 import subprocess
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from tas_proto.elemental.__main__ import plan, run
 from tas_proto.elemental.config import Settings, load_settings
 from tas_proto.elemental.gemini import BudgetedGemini, BudgetStop, estimate_input_tokens
-from tas_proto.elemental.observe import Observation, Span
+from tas_proto.elemental.observe import Observation, Span, spans_from
 from tas_proto.elemental.segment import Split, argon_windows, coarse_windows, segment_anomalies
 
 
@@ -189,7 +190,7 @@ def integrate_segment_replies(tmp_path, monkeypatch):
     monkeypatch.setattr("tas_proto.elemental.__main__.propose_split",
                         lambda video, source, window, *args: Split(window, 40, "STOP"))
 
-    def integrate_replies(left, right, hand=None):
+    def integrate_replies(left, right, hand=None, fps=1):
         def observe(video, source, window, model, *args):
             spans = right if window.start else left
             hands = {"left": [], "right": []}
@@ -201,12 +202,72 @@ def integrate_segment_replies(tmp_path, monkeypatch):
             return Observation(window, model, False, main, hands)
 
         monkeypatch.setattr("tas_proto.elemental.__main__.observe", observe)
-        run(video, LABELS, output, tmp_path / "cache", Settings(mode="segment"), 80, gemini=object())
+        settings = Settings(mode="segment", segment_argon_fps=fps)
+        run(video, LABELS, output, tmp_path / "cache", settings, 80, gemini=object())
         timeline = json.loads((output / "timeline.json").read_text())
         anomalies = json.loads((output / "segment_anomalies.json").read_text())
         return timeline, [item for item in anomalies if item.get("reason") != "no_argon_transition_near_flash_split"]
 
     return integrate_replies
+
+
+@pytest.mark.parametrize(("seam", "hand", "low_confidence"), [
+    (38, None, False), (41, None, False), (45, None, False),
+    (41, "left", False), (41, "right", False), (41, None, True),
+])
+def test_segment_checks_unsupported_handoff_away_from_planned_cut(
+        integrate_segment_replies, seam, hand, low_confidence):
+    left = [Span(0, seam - 2, "waiting"), Span(seam - 2, seam, "walking")]
+    right = [Span(seam, seam + 2, "waiting"), Span(seam + 2, 80, "walking")]
+    if low_confidence:
+        left.append(Span(seam, 55, "walking", .5))
+        right.insert(0, Span(25, seam, "waiting", .5))
+    timeline, anomalies = integrate_segment_replies(left, right, hand)
+    rows = timeline["micro_events" if hand else "main"]
+    assert [(r["start_s"], r["end_s"], r["label"], r["needs_review"]) for r in rows] == [
+        (0, seam - 2, "waiting", False), (seam - 2, seam + 2, "unknown", True),
+        (seam + 2, 80, "walking", False),
+    ]
+    expected = {"reason": "unsupported_merged_transition", "time_s": seam,
+                "start_s": seam - 2, "end_s": seam + 2, "needs_review": True}
+    if hand:
+        expected["hand"] = hand
+    assert anomalies == [expected]
+
+
+@pytest.mark.parametrize(("right_frame", "expected"), [
+    (44, [(0, 39.333333, "waiting"), (39.333333, 80, "walking")]),
+    (45, [(0, 39.333333, "waiting"), (39.333333, 40, "unknown"), (40, 80, "walking")]),
+])
+def test_segment_compares_frame_differences_after_rounding(integrate_segment_replies, right_frame, expected):
+    settings = Settings(mode="segment", segment_argon_fps=3)
+    left, right = argon_windows([Split(coarse_windows(settings, 80)[0], 40, "STOP")], 80, settings)
+
+    def reply(window, frame):
+        spans = [{"startFrame": start, "endFrame": end, "label": label, "confidence": 1}
+                 for start, end, label in ((0, frame, "waiting"), (frame, window.frame_limit, "walking"))]
+        return spans_from(spans, window, window.frame_limit, LABELS)
+
+    timeline, anomalies = integrate_segment_replies(reply(left, 118), reply(right, right_frame), fps=3)
+    assert [(r["start_s"], r["end_s"], r["label"]) for r in timeline["main"]] == expected
+    assert bool(anomalies) == (right_frame == 45)
+
+
+def test_segment_retains_observed_transition_during_off_schedule_handoff(integrate_segment_replies):
+    timeline, anomalies = integrate_segment_replies(
+        [Span(0, 41, "waiting")],
+        [Span(25, 41, "waiting"), Span(41, 80, "walking")],
+    )
+    assert [(r["start_s"], r["end_s"], r["label"], r["needs_review"]) for r in timeline["main"]] == [
+        (0, 41, "waiting", False), (41, 80, "walking", False),
+    ]
+    assert anomalies == []
+
+
+def test_readme_limits_the_segment_planning_rate_to_segment_mode():
+    readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+    assert "区間分析（`--mode segment`）の `--plan` は、1フレームあたり1,120トークン" in readme
+    assert "通常モード（`--mode tiered`）の試算は高解像度で285、それ以外で75トークン" in readme
 
 
 def test_segment_keeps_agreement_between_separate_short_actions(integrate_segment_replies):
